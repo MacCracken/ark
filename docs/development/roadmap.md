@@ -2,7 +2,7 @@
 
 > Per-release detail lives in [CHANGELOG.md](../../CHANGELOG.md). This roadmap
 > tracks the *shape*: what has shipped, what's open, and the forward AGNOS /
-> sovereignty track. Current release: **1.5.1**.
+> sovereignty track. Current release: **1.5.2**.
 
 ## Shipped
 
@@ -55,8 +55,13 @@
   did not compile for agnos. The trust set built from a mela keyring now holds only
   key versions valid now. A repeated `file_checksums` key, which bayan 1.11 refuses,
   can no longer be written. A failed update check is reported as a failure.
+- **1.5.2 (2026-12-10) — output that reports what happened.** Found on the first bootable
+  agnos image. `ark status` printed fixed text; it and `ark list` now count dpkg, the
+  marketplace registry and `PackageDb`. `ark verify` no longer calls every file altered.
+  Commands that could not read or write their data say so and exit non-zero.
+  `packages.json` is 0644. nous 1.7.5 makes the marketplace registry work on agnos.
 
-**Deps (1.5.1):** cyrius 6.7.18; nous 1.7.4, mela 1.5.2, agnostik 2.0.0 (git; bayan
+**Deps (1.5.2):** cyrius 6.7.18; nous 1.7.5, mela 1.5.2, agnostik 2.0.0 (git; bayan
 1.11.1 via nous, satisfied by the stdlib fold); sigil 3.13.15, sandhi 1.13.7, sankoch
 2.8.9, bayan 1.11.1, sakshi 2.5.10 (cyrius stdlib).
 
@@ -138,8 +143,8 @@ This section lists only what 6.6.5 itself changes.
   (fail-closed). 1.5.1 stops writing one; an existing file needs the duplicate
   removed by hand. Only an `.ark` whose index lists a path twice produces one.
 - [x] **`ark search` / `ark list` still read a failed nous query as "nothing found".**
-  1.5.1 fixed `ark update` / `ark upgrade` (they report the failure). Done after
-  1.5.1 (CHANGELOG, Unreleased), along with `status` and `info`.
+  1.5.1 fixed `ark update` / `ark upgrade` (they report the failure). Done at
+  1.5.2, along with `status` and `info`.
 - [ ] **Upstream, not ark's:**
   - ~~nous: the raw `syscall(SYS_STAT, …)` sites in `src/util.cyr` / `src/command.cyr`
     read x86_64 Linux offsets on agnos.~~ Fixed in nous 1.7.5.
@@ -147,11 +152,11 @@ This section lists only what 6.6.5 itself changes.
   - bayan 1.11: JSON parsing costs about 1.5x what it did. No ark bench parses
     JSON (`pkg_db_load` is unbenched).
 
-### Found after 1.5.1 (the `ark status` fix)
+### Found at 1.5.2
 - [x] **`ark list` and `ark status` did not count packages ark installed itself.** Both
-  now merge `PackageDb` into nous's list (`ark_installed_r`; CHANGELOG, Unreleased).
+  now merge `PackageDb` into nous's list (`ark_installed_r`).
 - [x] **`packages.json` was 0600, so only root could count or verify ark's packages.** It
-  is 0644 now (CHANGELOG, Unreleased).
+  is 0644 now.
 - [ ] **`ark info` and `ark search` do not look in `PackageDb`**, so a package installed
   from a `.ark` is "not found in any source".
 - [ ] **`ark list`, `ark search` and `ark info` print no packages**, only a total or a

@@ -106,7 +106,7 @@ system can use, and takes its counts from the same list as `ark list`:
 
 ```
 OK: === ark status ===
-  Version: 1.5.1
+  Version: 1.5.2
   Strategy: SystemFirst
   System backend: native
   Marketplace dir: /var/lib/agnos/marketplace

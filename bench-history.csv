@@ -53,3 +53,12 @@ date,tier,benchmark,iters,total_us,per_iter_ns
 2026-11-13-1.5.1,tier2-package-db,db_integrity_20,10000,17235,1724
 2026-11-13-1.5.1,tier3-transaction,txn_begin_commit,10000,38130,3813
 2026-11-13-1.5.1,tier3-transaction,output_display,10000,6584,658
+2026-12-10-1.5.2,tier1-construct,cmd_create,100000,25887,259
+2026-12-10-1.5.2,tier1-construct,config_default,100000,39514,395
+2026-12-10-1.5.2,tier1-construct,source_to_str,100000,3652,37
+2026-12-10-1.5.2,tier1-construct,group_meta_pkg,100000,5449,54
+2026-12-10-1.5.2,tier2-package-db,db_search_20,10000,18682,1868
+2026-12-10-1.5.2,tier2-package-db,db_total_size_20,10000,5849,585
+2026-12-10-1.5.2,tier2-package-db,db_integrity_20,10000,17858,1786
+2026-12-10-1.5.2,tier3-transaction,txn_begin_commit,10000,41281,4128
+2026-12-10-1.5.2,tier3-transaction,output_display,10000,6411,641

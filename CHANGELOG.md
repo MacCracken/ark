@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.2] - 2026-12-10
 
 **`ark status` and the commands like it report what they read.** 570 passed / 0 failed (453
 before). Found by running ark on the first bootable agnos image, where `ark status` claimed apt
@@ -28,7 +28,7 @@ On agnos (x86_64, under QEMU), with nothing installed:
 
 ```
 OK: === ark status ===
-  Version: 1.5.1
+  Version: 1.5.2
   Strategy: SystemFirst
   System backend: native
   Marketplace dir: /var/lib/agnos/marketplace
@@ -113,6 +113,31 @@ now, and an altered file is still reported.
   list without checking for an error, so under nous 1.7.5 it crashed on a host whose `apt-get`
   fails. It and the nous integration test now set apt's availability themselves. Checked with apt
   absent, working and failing.
+
+### Size and benchmarks
+
+- **Binary** (`CYRIUS_DCE=1`, x86_64 Linux): 1,861,896 → **1,875,224 B**. agnos: 3,861,760 → **3,875,096 B**.
+- **Warnings:** the same 3 as 1.5.1.
+
+`cyrius bench tests/ark.bcyr`, median of 3 alternating runs per side:
+
+| bench | 1.5.1 (µs) | 1.5.2 (µs) | Δ |
+|---|---|---|---|
+| cmd_create (100k) | 25,978 | 25,887 | −0.4 % |
+| config_default (100k) | 39,324 | 39,514 | +0.5 % |
+| source_to_str (100k) | 3,633 | 3,652 | +0.5 % |
+| group_meta_pkg (100k) | 5,815 | 5,449 | −6.3 % |
+| db_search_20 (10k) | 18,638 | 18,682 | +0.2 % |
+| db_total_size_20 (10k) | 5,859 | 5,849 | −0.2 % |
+| db_integrity_20 (10k) | 17,346 | 17,858 | +3.0 % |
+| txn_begin_commit (10k) | 40,870 | 41,281 | +1.0 % |
+| output_display (10k) | 6,393 | 6,411 | +0.3 % |
+
+- Only `group_meta_pkg` has no overlap between runs (5,782–5,953 vs 5,413–5,469 µs). Its source did
+  not change, so that is code layout.
+- `db_integrity_20` overlaps (17,217–17,640 vs 17,449–17,874 µs).
+- Appended to `bench-history.csv` (tagged `2026-12-10-1.5.2`). `ark list` and `ark status` have no
+  bench.
 
 ## [1.5.1] - 2026-11-13
 
