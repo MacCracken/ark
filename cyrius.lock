@@ -1,7 +1,7 @@
 commit	e6d33aa3c10355921e85cac1734dc49841f53e5f	agnostik	https://github.com/MacCracken/agnostik.git	2.0.0
 commit	965298dfaa16587ac1835e1ced8482184bd864a6	bayan	https://github.com/MacCracken/bayan.git	1.11.1
 commit	5fb9e17e9ee11b318c8308b084ab9a47b244e118	mela	https://github.com/MacCracken/mela.git	1.5.2
-commit	83c5c5791ef96fe4035b5fd01157878be4c0d389	nous	https://github.com/MacCracken/nous.git	1.7.4
+commit	4acc08b113994546bd70670bf952ccd535bfe264	nous	https://github.com/MacCracken/nous.git	1.7.5
 85dfdf8eaef4cdd64f192495f99f421162725452f85e1bd06c7cebad18f32168  lib/agnostik.cyr
 346716377b00f36e58eb16cf7fe1dd62dd8fe577930d0d0429f822795b35817c  lib/alloc.cyr
 5afd5bb7cba4e49fee331f6a2838f4e01d9781defaf531403f6616f42ac7151b  lib/alloc_agnos.cyr
@@ -51,7 +51,7 @@ d5b83ff02db7e60019de656db8dfbb7271480707240e2e09d5be4ed85923dc4d  lib/mela.cyr
 6390e2b0611636af94078acc9a6122eaaeab59b31c5cffe95bbcbc77d89748e5  lib/mmap.cyr
 69eb81d777646d1b4dbaf69ebc38cb7ed680231d44cc833eb861978ef2255262  lib/net.cyr
 809d379cc3af30d9625b893481df546a225d32d792dfd0d8e791d335a9da2aee  lib/niyama.cyr
-6e9a4275d0bd1f7762d9c92047a4bb71187c9c7d93f8b6a6b5171e840f7a6298  lib/nous.cyr
+db7d88c894b1844b03c511b38e14311f1b7ae1ff0243f159a1442d5a5677d681  lib/nous.cyr
 16d92c974874d54467facb1a59d120f164d0215ad24a75a8aebe2abcb4c38a57  lib/overflow.cyr
 3fb12290dab7219d36bc715716086a54be671bf75b6bcb1c816d08e92a34942c  lib/pam.cyr
 4a8f6db7d99bbc2934c3d36e8d440e7e004d9d2b6566a2a59066063c623d721d  lib/patra.cyr

@@ -32,24 +32,50 @@ fn nous_resolver_new(mkt_dir, cache_dir) {
     return r;
 }
 
-fn nous_resolve(r, name) {
-    if (r == 0) { return 0; }
+# Err text when nous could not be started at all (ark_mgr_new left no resolver).
+var NO_RESOLVER_MSG = "the package resolver could not be started";
+
+# Why nous's marketplace registry is incomplete (Str), or 0 when all of it was read.
+# A partial registry is still Ok to nous, which keeps what it could read; the paths it
+# could not are in nous_registry_problems (nous 1.7.5). An answer that depends on the
+# registry being whole has to check here first.
+fn ark_registry_problem(r) {
+    var problems = nous_registry_problems(rs_reg(r));
+    var n = vec_len(problems);
+    if (n == 0) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add(sb, nous_error_msg(vec_get(problems, 0)));
+    if (n > 1) {
+        str_builder_add_cstr(sb, " (and ");
+        str_builder_add_int(sb, n - 1);
+        str_builder_add_cstr(sb, " more)");
+    }
+    return str_builder_build(sb);
+}
+
+# Resolve one name: Ok(ResolvedPkg), Ok(0) when no source has it, or Err(Str) when
+# the lookup itself failed.
+fn nous_resolve_r(r, name) {
+    if (r == 0) { return Err(str_from(NO_RESOLVER_MSG)); }
     var rr_t, rr = resolver_resolve(r, name);
     if (is_err_result(rr_t)) {
-        # Try suggestion on invalid/not-found
         var err = rr;
-        if (ne_kind(err) == NOUS_ERR_INVALID_PACKAGE_NAME) {
-            var known = collect_known_names(r);
-            var sug = suggest_package(ne_msg(err), known);
-            if (sug > 0) {
-                var msg = build_suggestion(ne_msg(err), sug);
-                print(str_data(msg), str_len(msg));
-                print("\n", 1);
-            }
+        if (ne_kind(err) != NOUS_ERR_INVALID_PACKAGE_NAME) { return Err(nous_error_msg(err)); }
+        # Try suggestion on invalid/not-found
+        var known = collect_known_names(r);
+        var sug = suggest_package(ne_msg(err), known);
+        if (sug > 0) {
+            var msg = build_suggestion(ne_msg(err), sug);
+            print(str_data(msg), str_len(msg));
+            print("\n", 1);
         }
-        return 0;
+        return Ok(0);
     }
-    return rr;
+    if (rr == 0) {
+        var gap = ark_registry_problem(r);
+        if (gap != 0) { return Err(gap); }
+    }
+    return Ok(rr);
 }
 
 fn nous_resolve_all(r, names) {
@@ -57,19 +83,70 @@ fn nous_resolve_all(r, names) {
     return resolver_resolve_all_with_recipes(r, names);
 }
 
-fn nous_search(r, query) {
-    if (r == 0) { return vec_new(); }
+# Ok(vec of ResolvedPkg) matching `query`, or Err(Str) when a source failed.
+fn nous_search_r(r, query) {
+    if (r == 0) { return Err(str_from(NO_RESOLVER_MSG)); }
     var rr_t, rr = resolver_search(r, query);
-    if (is_err_result(rr_t)) { return vec_new(); }
-    var sr = rr;
-    return sr_results(sr);
+    if (is_err_result(rr_t)) { return Err(nous_error_msg(rr)); }
+    return Ok(sr_results(rr));
 }
 
-fn nous_list_installed(r) {
-    if (r == 0) { return vec_new(); }
+# Everything installed: Ok(vec of InstalledPkg, byte-sorted by name), or Err(Str)
+# when any part of it could not be read. `ark list` and `ark status` both count from
+# this, so they cannot disagree. Two records make it up: nous's list (the marketplace
+# registry and dpkg) and PackageDb, where ark records what its own installer put on
+# disk from a `.ark`, which on agnos is everything.
+fn ark_installed_r(mgr) {
+    var r = amgr_resolver(mgr);
+    if (r == 0) { return Err(str_from(NO_RESOLVER_MSG)); }
     var rr_t, rr = resolver_list(r);
-    if (is_err_result(rr_t)) { return vec_new(); }
-    return rr;
+    if (is_err_result(rr_t)) { return Err(nous_error_msg(rr)); }
+    var gap = ark_registry_problem(r);
+    if (gap != 0) { return Err(gap); }
+    var problem = ark_db_problem(mgr);
+    if (problem != 0) { return Err(problem); }
+    return Ok(ark_merge_installed(rr, amgr_db(mgr)));
+}
+
+# nous's rows plus PackageDb's entries. A package in both is one package, and ark's
+# own record stands for it. dpkg's packages and ark's are kept apart: `curl` from
+# dpkg and a marketplace `curl` are two installs.
+fn ark_merge_installed(rows, db) {
+    var out = vec_new();
+    var i = 0;
+    while (i < vec_len(rows)) {
+        var row = vec_get(rows, i);
+        # A dpkg row's name is a slice of dpkg-query's output; the map needs a cstr.
+        var e = pkg_db_get(db, str_cstr(ip_name(row)));
+        var same = 0;
+        if (e != 0) {
+            if ((pdbe_source(e) == SOURCE_SYSTEM) == (ip_src(row) == SOURCE_SYSTEM)) { same = 1; }
+        }
+        if (same == 0) { vec_push(out, row); }
+        i = i + 1;
+    }
+    var entries = pkg_db_list(db);
+    i = 0;
+    while (i < vec_len(entries)) {
+        var p = vec_get(entries, i);
+        vec_push(out, installed_pkg_new(pdbe_name(p), pdbe_version(p), pdbe_source(p),
+            pdbe_installed_at(p), pdbe_size(p), 0));
+        i = i + 1;
+    }
+    sort_installed(out);
+    return out;
+}
+
+# How many of `pkgs` (InstalledPkg) came from `source`; every one when source < 0.
+fn ark_count_source(pkgs, source) {
+    if (source < 0) { return vec_len(pkgs); }
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(pkgs)) {
+        if (ip_src(vec_get(pkgs, i)) == source) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
 }
 
 # Multi-source update detection (1.1.3) — apt via nous's sysdb, plus marketplace/
@@ -279,6 +356,18 @@ fn _apply_native_root(mgr, cmd) {
     return 0;
 }
 
+# An output command's result: a failure, so a non-zero exit, when it printed an
+# error line. A command that could not read its data says so and does not exit 0.
+fn ark_output_result(output, packages) {
+    var ok = 1;
+    var i = 0;
+    while (i < vec_len(output)) {
+        if (oline_tag(vec_get(output, i)) == LINE_ERROR) { ok = 0; }
+        i = i + 1;
+    }
+    return ark_result_new(ok, ark_output_to_display_string(output), packages, SOURCE_UNKNOWN);
+}
+
 fn ark_execute(mgr, cmd) {
     var tag = acmd_tag(cmd);
     if (tag == CMD_INSTALL) {
@@ -314,36 +403,29 @@ fn ark_execute(mgr, cmd) {
     }
     if (tag == CMD_REMOVE) { return ark_remove(mgr, acmd_packages(cmd), acmd_purge(cmd)); }
     if (tag == CMD_SEARCH) {
-        var out = ark_search(mgr, acmd_query(cmd), acmd_source(cmd));
-        return ark_result_new(1, ark_output_to_display_string(out), vec_new(), SOURCE_UNKNOWN);
+        return ark_output_result(ark_search(mgr, acmd_query(cmd), acmd_source(cmd)), vec_new());
     }
     if (tag == CMD_LIST) {
-        var out = ark_list(mgr, acmd_source(cmd));
-        return ark_result_new(1, ark_output_to_display_string(out), vec_new(), SOURCE_UNKNOWN);
+        return ark_output_result(ark_list(mgr, acmd_source(cmd)), vec_new());
     }
     if (tag == CMD_INFO) {
-        var out = ark_info(mgr, acmd_package(cmd));
         var pkgs = vec_new(); vec_push(pkgs, acmd_package(cmd));
-        return ark_result_new(1, ark_output_to_display_string(out), pkgs, SOURCE_UNKNOWN);
+        return ark_output_result(ark_info(mgr, acmd_package(cmd)), pkgs);
     }
     if (tag == CMD_UPDATE) {
-        var out = ark_update(mgr);
-        return ark_result_new(1, ark_output_to_display_string(out), vec_new(), SOURCE_UNKNOWN);
+        return ark_output_result(ark_update(mgr), vec_new());
     }
     if (tag == CMD_UPGRADE) { return ark_upgrade(mgr, acmd_packages(cmd)); }
     if (tag == CMD_STATUS) {
-        var out = ark_status(mgr);
-        return ark_result_new(1, ark_output_to_display_string(out), vec_new(), SOURCE_UNKNOWN);
+        return ark_output_result(ark_status(mgr), vec_new());
     }
     if (tag == CMD_HOLD) { return ark_hold(mgr, acmd_packages(cmd)); }
     if (tag == CMD_UNHOLD) { return ark_unhold(mgr, acmd_packages(cmd)); }
     if (tag == CMD_VERIFY) {
-        var out = ark_verify(mgr, acmd_package(cmd));
-        return ark_result_new(1, ark_output_to_display_string(out), vec_new(), SOURCE_UNKNOWN);
+        return ark_output_result(ark_verify(mgr, acmd_package(cmd)), vec_new());
     }
     if (tag == CMD_HISTORY) {
-        var out = ark_history(mgr, acmd_count(cmd));
-        return ark_result_new(1, ark_output_to_display_string(out), vec_new(), SOURCE_UNKNOWN);
+        return ark_output_result(ark_history(mgr, acmd_count(cmd)), vec_new());
     }
     if (tag == CMD_PIN) { return ark_pin(mgr, acmd_packages(cmd), acmd_force(cmd)); }
     if (tag == CMD_UNPIN) { return ark_unpin(mgr, acmd_packages(cmd)); }
@@ -352,6 +434,30 @@ fn ark_execute(mgr, cmd) {
     if (tag == CMD_RESTORE) { return ark_restore(mgr, acmd_package(cmd)); }
     if (tag == CMD_BAZAAR) { return ark_bazaar(mgr, acmd_group(cmd), acmd_query(cmd)); }
     return ark_result_new(0, str_from("Unknown command"), vec_new(), SOURCE_UNKNOWN);
+}
+
+# Why PackageDb's contents are not known (Str), or 0 when they are.
+fn ark_db_problem(mgr) {
+    var db = amgr_db(mgr);
+    if (pdb_loaded_ok(db) == 1) { return 0; }
+    return ark_failed_msg("package database could not be read: ", pdb_path(db));
+}
+
+# Save PackageDb after `affected` entries changed, and report "<n><what>". An
+# unreadable database or a failed save is a failure: the change did not last.
+fn ark_db_change_result(mgr, affected, what) {
+    var problem = ark_db_problem(mgr);
+    if (problem != 0) { return ark_result_new(0, problem, vec_new(), SOURCE_UNKNOWN); }
+    if (vec_len(affected) > 0) {
+        if (pkg_db_save(amgr_db(mgr)) == 0) {
+            return ark_result_new(0, ark_failed_msg("package database could not be saved: ",
+                pdb_path(amgr_db(mgr))), vec_new(), SOURCE_UNKNOWN);
+        }
+    }
+    var sb = str_builder_new();
+    str_builder_add_int(sb, vec_len(affected));
+    str_builder_add_cstr(sb, what);
+    return ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN);
 }
 
 fn ark_pin(mgr, packages, pin_source) {
@@ -366,12 +472,8 @@ fn ark_pin(mgr, packages, pin_source) {
         }
         i = i + 1;
     }
-    pkg_db_save(amgr_db(mgr));
-    var sb = str_builder_new();
-    str_builder_add_int(sb, vec_len(affected));
-    if (pin_source) { str_builder_add_cstr(sb, " package(s) source-pinned"); }
-    else { str_builder_add_cstr(sb, " package(s) version-pinned"); }
-    return ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN);
+    if (pin_source) { return ark_db_change_result(mgr, affected, " package(s) source-pinned"); }
+    return ark_db_change_result(mgr, affected, " package(s) version-pinned");
 }
 
 fn ark_unpin(mgr, packages) {
@@ -379,16 +481,13 @@ fn ark_unpin(mgr, packages) {
     var i = 0;
     while (i < vec_len(packages)) {
         var name = vec_get(packages, i);
-        pkg_db_unpin_version(amgr_db(mgr), name);
-        pkg_db_unpin_source(amgr_db(mgr), name);
-        vec_push(affected, name);
+        if (pkg_db_unpin_version(amgr_db(mgr), name)) {
+            pkg_db_unpin_source(amgr_db(mgr), name);
+            vec_push(affected, name);
+        }
         i = i + 1;
     }
-    pkg_db_save(amgr_db(mgr));
-    var sb = str_builder_new();
-    str_builder_add_int(sb, vec_len(affected));
-    str_builder_add_cstr(sb, " package(s) unpinned");
-    return ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN);
+    return ark_db_change_result(mgr, affected, " package(s) unpinned");
 }
 
 # Rollback: generate a reverse plan from a transaction.
@@ -465,57 +564,64 @@ fn ark_rollback(mgr, txn_id_str) {
     return ark_apply_or_describe(mgr, plan, described);
 }
 
+# Copy the file `src` to `dst` (Strs), making dst's parent directory.
+# 1 = copied, 0 = no such source file, -1 = the read or the write failed.
+fn ark_copy_file(src, dst) {
+    if (ark_path_exists(str_data(src)) == 0) { return 0; }
+    # ark_read_whole answers 0 for an unreadable and for an empty file alike; ark
+    # never writes either state file empty.
+    var content = ark_read_whole(str_data(src));
+    if (content == 0) { return 0 - 1; }
+    if (apkg_mkdir_parents(str_data(dst)) != 0) { return 0 - 1; }
+    if (file_write_all(str_data(dst), str_data(content), str_len(content)) != str_len(content)) { return 0 - 1; }
+    return 1;
+}
+
+# Copy ark's two state files, packages.json and transaction.log, and report
+# "<done><where>". Failing to copy either, or finding neither, is a failure.
+fn ark_copy_state(db_src, db_dst, log_src, log_dst, done, where) {
+    var d = ark_copy_file(db_src, db_dst);
+    if (d < 0) { return ark_result_new(0, ark_failed_msg("Could not copy ", db_src), vec_new(), SOURCE_UNKNOWN); }
+    var l = ark_copy_file(log_src, log_dst);
+    if (l < 0) { return ark_result_new(0, ark_failed_msg("Could not copy ", log_src), vec_new(), SOURCE_UNKNOWN); }
+    if (d == 0 && l == 0) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "Nothing copied: neither ");
+        str_builder_add(sb, db_src);
+        str_builder_add_cstr(sb, " nor ");
+        str_builder_add(sb, log_src);
+        str_builder_add_cstr(sb, " exists");
+        return ark_result_new(0, str_builder_build(sb), vec_new(), SOURCE_UNKNOWN);
+    }
+    return ark_result_new(1, ark_failed_msg(done, where), vec_new(), SOURCE_UNKNOWN);
+}
+
 # Backup: copy packages.json and transaction.log to a timestamped dir
 fn ark_backup(mgr) {
     var cfg = amgr_config(mgr);
-    var ts = ark_now_secs();
     var sb = str_builder_new();
     str_builder_add(sb, acfg_cache_dir(cfg));
     str_builder_add_cstr(sb, "/backup-");
-    str_builder_add_int(sb, ts);
+    str_builder_add_int(sb, ark_now_secs());
     var backup_dir = str_builder_build(sb);
-    sys_mkdir(str_data(backup_dir), 448);
-    # Copy package DB
-    var db_src = acfg_db_path(cfg);
-    var db_dst_sb = str_builder_new();
-    str_builder_add(db_dst_sb, backup_dir);
-    str_builder_add_cstr(db_dst_sb, "/packages.json");
-    var db_dst = str_builder_build(db_dst_sb);
-    var db = ark_read_whole(str_data(db_src));
-    if (db != 0) { file_write_all(str_data(db_dst), str_data(db), str_len(db)); }
-    # Copy transaction log
-    var log_src = acfg_log_path(cfg);
-    var log_dst_sb = str_builder_new();
-    str_builder_add(log_dst_sb, backup_dir);
-    str_builder_add_cstr(log_dst_sb, "/transaction.log");
-    var log_dst = str_builder_build(log_dst_sb);
-    var lg = ark_read_whole(str_data(log_src));
-    if (lg != 0) { file_write_all(str_data(log_dst), str_data(lg), str_len(lg)); }
-    var msg_sb = str_builder_new();
-    str_builder_add_cstr(msg_sb, "Backup created: ");
-    str_builder_add(msg_sb, backup_dir);
-    return ark_result_new(1, str_builder_build(msg_sb), vec_new(), SOURCE_UNKNOWN);
+    # 0700, set before anything is copied in. The copies fail when it cannot be made.
+    if (ark_path_exists(str_data(acfg_db_path(cfg))) == 1 || ark_path_exists(str_data(acfg_log_path(cfg))) == 1) {
+        apkg_mkdir_parents(str_data(backup_dir));
+        ark_mkdir(str_data(backup_dir), 448);
+    }
+    return ark_copy_state(
+      acfg_db_path(cfg), path_join(backup_dir, str_from("packages.json")),
+      acfg_log_path(cfg), path_join(backup_dir, str_from("transaction.log")),
+      "Backup created: ", backup_dir);
 }
 
 # Restore: copy backup files back to active paths
 fn ark_restore(mgr, backup_path) {
     var cfg = amgr_config(mgr);
-    # Restore package DB
-    var db_src_sb = str_builder_new();
-    str_builder_add(db_src_sb, backup_path);
-    str_builder_add_cstr(db_src_sb, "/packages.json");
-    var db = ark_read_whole(str_data(str_builder_build(db_src_sb)));
-    if (db != 0) { file_write_all(str_data(acfg_db_path(cfg)), str_data(db), str_len(db)); }
-    # Restore transaction log
-    var log_src_sb = str_builder_new();
-    str_builder_add(log_src_sb, backup_path);
-    str_builder_add_cstr(log_src_sb, "/transaction.log");
-    var lg = ark_read_whole(str_data(str_builder_build(log_src_sb)));
-    if (lg != 0) { file_write_all(str_data(acfg_log_path(cfg)), str_data(lg), str_len(lg)); }
-    var msg_sb = str_builder_new();
-    str_builder_add_cstr(msg_sb, "Restored from: ");
-    str_builder_add(msg_sb, backup_path);
-    return ark_result_new(1, str_builder_build(msg_sb), vec_new(), SOURCE_UNKNOWN);
+    return ark_copy_state(
+      path_join(backup_path, str_from("packages.json")), acfg_db_path(cfg),
+      path_join(backup_path, str_from("transaction.log")), acfg_log_path(cfg),
+      "Restored from: ", backup_path);
 }
 
 fn ark_install(mgr, packages, force) {
@@ -596,14 +702,30 @@ fn ark_remove(mgr, packages, purge) {
     return ark_apply_or_describe(mgr, plan, described);
 }
 
+# "<what><reason>" as one Str, for an error line.
+fn ark_failed_msg(what, reason) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, what);
+    str_builder_add(sb, reason);
+    return str_builder_build(sb);
+}
+
 fn ark_search(mgr, query, source_filter) {
     var output = ark_output_new();
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "Search: ");
     str_builder_add(sb, query);
     ark_output_add(output, output_line_header(str_builder_build(sb)));
-    var results = nous_search(amgr_resolver(mgr), query);
-    if (vec_len(results) == 0) {
+    var t, results = nous_search_r(amgr_resolver(mgr), query);
+    if (is_err_result(t)) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Search failed: ", results)));
+        return output;
+    }
+    # An unreadable registry leaves the matches below valid but not complete.
+    var gap = ark_registry_problem(amgr_resolver(mgr));
+    if (gap != 0) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Search is incomplete: ", gap)));
+    } elif (vec_len(results) == 0) {
         ark_output_add(output, output_line_warning(str_from("No packages found")));
     }
     ark_output_add(output, output_line_separator());
@@ -614,26 +736,42 @@ fn ark_search(mgr, query, source_filter) {
     return output;
 }
 
+# "N package(s)": the total line `ark list` and `ark status` share.
+fn ark_total_line(n) {
+    var sb = str_builder_new();
+    str_builder_add_int(sb, n);
+    str_builder_add_cstr(sb, " package(s)");
+    return output_line_info(str_from("Total"), str_builder_build(sb));
+}
+
 fn ark_list(mgr, source_filter) {
+    var t, v = ark_installed_r(mgr);
+    return ark_list_render(source_filter, t, v);
+}
+
+# Render ark_installed_r's pair: a failed query is an error, never "No packages
+# installed".
+fn ark_list_render(source_filter, t, v) {
     var output = ark_output_new();
     if (source_filter >= 0) {
         var sb = str_builder_new();
         str_builder_add_cstr(sb, "Installed packages [");
-        str_builder_add_cstr(sb, source_to_str(source_filter));
+        str_builder_add(sb, source_to_str(source_filter));
         str_builder_add_cstr(sb, "]");
         ark_output_add(output, output_line_header(str_builder_build(sb)));
     } else {
         ark_output_add(output, output_line_header(str_from("Installed packages")));
     }
-    var packages = nous_list_installed(amgr_resolver(mgr));
-    if (vec_len(packages) == 0) {
+    if (is_err_result(t)) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Installed packages could not be read: ", v)));
+        return output;
+    }
+    var n = ark_count_source(v, source_filter);
+    if (n == 0) {
         ark_output_add(output, output_line_warning(str_from("No packages installed")));
     }
     ark_output_add(output, output_line_separator());
-    var csb = str_builder_new();
-    str_builder_add_int(csb, vec_len(packages));
-    str_builder_add_cstr(csb, " package(s)");
-    ark_output_add(output, output_line_info(str_from("Total"), str_builder_build(csb)));
+    ark_output_add(output, ark_total_line(n));
     return output;
 }
 
@@ -643,7 +781,11 @@ fn ark_info(mgr, package) {
     str_builder_add_cstr(sb, "Package: ");
     str_builder_add(sb, package);
     ark_output_add(output, output_line_header(str_builder_build(sb)));
-    var resolved = nous_resolve(amgr_resolver(mgr), package);
+    var t, resolved = nous_resolve_r(amgr_resolver(mgr), package);
+    if (is_err_result(t)) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Lookup failed: ", resolved)));
+        return output;
+    }
     if (resolved == 0) {
         var wsb = str_builder_new();
         str_builder_add_cstr(wsb, "Package '");
@@ -654,9 +796,25 @@ fn ark_info(mgr, package) {
     return output;
 }
 
+# Nothing to ask about updates: no apt, and no marketplace_url configured.
+var NO_UPDATE_SOURCE_MSG = "no update source: apt is not available and marketplace_url is not set";
+
+fn ark_has_update_source(mgr) {
+    var r = amgr_resolver(mgr);
+    if (r != 0) { if (sysdb_available(rs_sys(r)) == 1) { return 1; } }
+    var url = acfg_marketplace_url(amgr_config(mgr));
+    if (url != 0) { if (str_len(url) > 0) { return 1; } }
+    return 0;
+}
+
 fn ark_update(mgr) {
     var output = ark_output_new();
     ark_output_add(output, output_line_header(str_from("Update check")));
+    if (ark_has_update_source(mgr) == 0) {
+        ark_output_add(output, output_line_warning(ark_failed_msg("Nothing was checked: ",
+              str_from(NO_UPDATE_SOURCE_MSG))));
+        return output;
+    }
     var ut, updates = ark_check_updates_r(mgr);
     return ark_update_render(output, ut, updates);
 }
@@ -759,6 +917,10 @@ fn ark_upgrade(mgr, packages) {
     var plan = ark_build_upgrade_plan(mgr, updates, packages);
     var steps = iplan_steps(plan);
     if (vec_len(steps) == 0) {
+        if (ark_has_update_source(mgr) == 0) {
+            return ark_result_new(1, ark_failed_msg("Nothing was checked: ",
+                str_from(NO_UPDATE_SOURCE_MSG)), vec_new(), SOURCE_UNKNOWN);
+        }
         return ark_result_new(1, str_from("Nothing to upgrade (up to date, held, or filtered out)"),
           vec_new(), SOURCE_UNKNOWN);
     }
@@ -776,21 +938,107 @@ fn ark_upgrade(mgr, packages) {
     return ark_apply_or_describe(mgr, plan, described);
 }
 
-fn ark_status(mgr) {
+# Why the configured system backend cannot run here (Str), or 0 when it can.
+# native is ark's own `.ark` installer, compiled in, so it always can.
+fn ark_backend_problem(mgr) {
     var cfg = amgr_config(mgr);
+    var be = acfg_system_backend(cfg);
+    if (be == BACKEND_NATIVE) { return 0; }
+    var r = amgr_resolver(mgr);
+    if (r == 0) { return str_from(NO_RESOLVER_MSG); }
+    if (sysdb_available(rs_sys(r)) == 0) {
+        return str_from("apt-cache and dpkg-query are not both on PATH");
+    }
+    if (be == BACKEND_APT_AGNOS) {
+        var w = acfg_apt_wrapper(cfg);
+        var wc = str_cstr(w);
+        var found = 0;
+        if (str_index_of(w, 47) >= 0) { found = file_exists(wc); }
+        else { found = nous_which_exists(wc); }
+        if (found == 0) { return ark_failed_msg("apt wrapper not found: ", w); }
+    }
+    return 0;
+}
+
+# The sources this system can use, comma-separated: the system backend when it can
+# run, marketplace when its directory exists, flutter when its installer (agpkg) is
+# on PATH.
+fn ark_sources_str(mgr) {
+    var cfg = amgr_config(mgr);
+    var names = vec_new();
+    if (ark_backend_problem(mgr) == 0) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "system (");
+        str_builder_add_cstr(sb, backend_to_str(acfg_system_backend(cfg)));
+        str_builder_add_cstr(sb, ")");
+        vec_push(names, str_builder_build(sb));
+    }
+    if (is_dir(acfg_mkt_dir(cfg)) == 1) { vec_push(names, str_from("marketplace")); }
+    if (nous_which_exists("agpkg") == 1) { vec_push(names, str_from("flutter")); }
+    if (vec_len(names) == 0) { return str_from("none available"); }
+    return str_join(names, str_from(", "));
+}
+
+fn ark_status(mgr) {
+    var t, v = ark_installed_r(mgr);
+    return ark_status_render(mgr, t, v);
+}
+
+# Render the status for ark_installed_r's pair. A failed query gives an error
+# line and no counts. A source that is neither available nor in use gets no line.
+fn ark_status_render(mgr, t, v) {
+    var cfg = amgr_config(mgr);
+    var backend = str_from(backend_to_str(acfg_system_backend(cfg)));
     var output = ark_output_new();
     ark_output_add(output, output_line_header(str_from("ark status")));
     ark_output_add(output, output_line_info(str_from("Version"), str_from(ARK_VERSION_STR)));
     ark_output_add(output, output_line_info(str_from("Strategy"), str_from(strategy_to_str(acfg_strategy(cfg)))));
+    ark_output_add(output, output_line_info(str_from("System backend"), backend));
     ark_output_add(output, output_line_info(str_from("Marketplace dir"), acfg_mkt_dir(cfg)));
     ark_output_add(output, output_line_info(str_from("Cache dir"), acfg_cache_dir(cfg)));
     ark_output_add(output, output_line_separator());
-    ark_output_add(output, output_line_info(str_from("Sources"), str_from("system (apt), marketplace, flutter")));
-    ark_output_add(output, output_line_info(str_from("System packages"), str_from("0")));
-    ark_output_add(output, output_line_info(str_from("Marketplace packages"), str_from("0")));
-    ark_output_add(output, output_line_info(str_from("Flutter apps"), str_from("0")));
-    ark_output_add(output, output_line_success(str_from("ark is operational")));
+    ark_output_add(output, output_line_info(str_from("Sources"), ark_sources_str(mgr)));
+    var problem = ark_backend_problem(mgr);
+    if (problem != 0) {
+        var wsb = str_builder_new();
+        str_builder_add_cstr(wsb, "System backend ");
+        str_builder_add(wsb, backend);
+        str_builder_add_cstr(wsb, " cannot be used: ");
+        str_builder_add(wsb, problem);
+        ark_output_add(output, output_line_warning(str_builder_build(wsb)));
+    }
+    if (is_err_result(t)) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Installed packages could not be counted: ", v)));
+        return output;
+    }
+    var nsys = ark_count_source(v, SOURCE_SYSTEM);
+    var r = amgr_resolver(mgr);
+    var dpkg = 0;
+    if (r != 0) { dpkg = sysdb_available(rs_sys(r)); }
+    if (nsys > 0 || dpkg == 1) {
+        ark_output_add(output, output_line_info(str_from("System packages"), ark_int_str(nsys)));
+    }
+    var nmkt = ark_count_source(v, SOURCE_MARKETPLACE);
+    if (nmkt > 0 || is_dir(acfg_mkt_dir(cfg)) == 1) {
+        ark_output_add(output, output_line_info(str_from("Marketplace packages"), ark_int_str(nmkt)));
+    }
+    var nflt = ark_count_source(v, SOURCE_FLUTTER_APP);
+    if (nflt > 0 || nous_which_exists("agpkg") == 1) {
+        ark_output_add(output, output_line_info(str_from("Flutter apps"), ark_int_str(nflt)));
+    }
+    # Only PackageDb can hold these, so there is no line unless it does.
+    var ncom = ark_count_source(v, SOURCE_COMMUNITY);
+    if (ncom > 0) {
+        ark_output_add(output, output_line_info(str_from("Community packages"), ark_int_str(ncom)));
+    }
+    ark_output_add(output, ark_total_line(vec_len(v)));
     return output;
+}
+
+fn ark_int_str(n) {
+    var sb = str_builder_new();
+    str_builder_add_int(sb, n);
+    return str_builder_build(sb);
 }
 
 fn ark_hold(mgr, packages) {
@@ -801,11 +1049,7 @@ fn ark_hold(mgr, packages) {
         if (pkg_db_hold(amgr_db(mgr), name)) { vec_push(affected, name); }
         i = i + 1;
     }
-    pkg_db_save(amgr_db(mgr));
-    var sb = str_builder_new();
-    str_builder_add_int(sb, vec_len(affected));
-    str_builder_add_cstr(sb, " package(s) held");
-    return ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN);
+    return ark_db_change_result(mgr, affected, " package(s) held");
 }
 
 fn ark_unhold(mgr, packages) {
@@ -816,11 +1060,7 @@ fn ark_unhold(mgr, packages) {
         if (pkg_db_unhold(amgr_db(mgr), name)) { vec_push(affected, name); }
         i = i + 1;
     }
-    pkg_db_save(amgr_db(mgr));
-    var sb = str_builder_new();
-    str_builder_add_int(sb, vec_len(affected));
-    str_builder_add_cstr(sb, " package(s) unheld");
-    return ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN);
+    return ark_db_change_result(mgr, affected, " package(s) unheld");
 }
 
 fn ark_verify(mgr, package) {
@@ -834,7 +1074,23 @@ fn ark_verify(mgr, package) {
     } else {
         ark_output_add(output, output_line_header(str_from("Integrity check: all packages")));
     }
-    if (vec_len(issues) == 0) {
+    var problem = ark_db_problem(mgr);
+    if (problem != 0) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Nothing was checked: ", problem)));
+        return output;
+    }
+    var checked = pkg_db_count(amgr_db(mgr));
+    if (str_len(package) > 0) {
+        checked = 1;
+        if (pkg_db_get(amgr_db(mgr), str_data(package)) == 0) {
+            ark_output_add(output, output_line_error(ark_failed_msg(
+                  "Nothing was checked: not in ark's package database: ", package)));
+            return output;
+        }
+    }
+    if (checked == 0) {
+        ark_output_add(output, output_line_warning(str_from("Nothing was checked: ark's package database is empty")));
+    } elif (vec_len(issues) == 0) {
         ark_output_add(output, output_line_success(str_from("No integrity issues found")));
     } else {
         var i = 0;
@@ -862,6 +1118,7 @@ fn ark_verify(mgr, package) {
     ark_output_add(output, output_line_separator());
     var csb = str_builder_new();
     str_builder_add_int(csb, vec_len(issues));
+    ark_output_add(output, output_line_info(str_from("Packages checked"), ark_int_str(checked)));
     ark_output_add(output, output_line_info(str_from("Issues found"), str_builder_build(csb)));
     return output;
 }
@@ -876,6 +1133,11 @@ fn ark_history(mgr, count) {
     str_builder_add_int(hsb, n);
     str_builder_add_cstr(hsb, ")");
     ark_output_add(output, output_line_header(str_builder_build(hsb)));
+    var lpath = tlog_path(amgr_log(mgr));
+    if (ark_unreadable(str_data(lpath)) == 1) {
+        ark_output_add(output, output_line_error(ark_failed_msg("Transaction log could not be read: ", lpath)));
+        return output;
+    }
     if (vec_len(recent) == 0) {
         ark_output_add(output, output_line_warning(str_from("No transactions recorded")));
     } else {

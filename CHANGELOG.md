@@ -5,6 +5,115 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+**`ark status` and the commands like it report what they read.** 570 passed / 0 failed (453
+before). Found by running ark on the first bootable agnos image, where `ark status` claimed apt
+and flutter and neither exists.
+
+### Fixed — `ark status` printed fixed text
+
+The sources, the three package counts (always 0) and "ark is operational" were string literals.
+
+- **Counts come from the list `ark list` uses**, through one helper (`ark_installed_r`), so the two
+  commands agree. A new `Total:` line matches `ark list`'s.
+- **New line `System backend:`** with the configured `apt`, `apt-agnos` or `native`. If it cannot run
+  here, a `WARN:` line says why.
+- **`Sources:` lists what this system can use**: the backend if it can run, marketplace if its
+  directory exists, flutter if `agpkg` is on PATH. Other sources get no count line.
+- **A failed query is an error.** `status` prints `ERROR: Installed packages could not be counted:
+  <reason>`, prints no counts, and exits 1. "ark is operational" is gone.
+
+On agnos (x86_64, under QEMU), with nothing installed:
+
+```
+OK: === ark status ===
+  Version: 1.5.1
+  Strategy: SystemFirst
+  System backend: native
+  Marketplace dir: /var/lib/agnos/marketplace
+  Cache dir: /var/cache/agnos/ark
+---
+  Sources: system (native)
+  Total: 0 package(s)
+```
+
+### Fixed — `ark list` left out every package ark installed itself
+
+`ark list` read only nous's list: the marketplace registry and dpkg. A package installed from a
+`.ark` is recorded in ark's own `PackageDb`, so `ark install ./pkg.ark` followed by `ark list`
+printed "No packages installed". On agnos that is how packages are installed.
+
+- **`ark list` and `ark status` now count both records.** On agnos, under QEMU: 0 packages, 1 after
+  `ark install /tmp/demo.ark`, 0 again after `ark remove`.
+- **A package in both records counts once**, and ark's own record stands for it. dpkg's packages and
+  ark's marketplace packages are separate installs, so a name in each counts twice.
+- **Each package counts under the source ark recorded.** A `.ark` installed from a file is recorded
+  as marketplace, so it adds to `Marketplace packages:`. `Community packages:` appears when there
+  are any.
+- **An unreadable `packages.json` fails both commands**, rather than leaving its packages out.
+
+### Changed — every user can read `packages.json`
+
+ark wrote it 0600, so once root had installed a `.ark`, no other user could count, list or verify
+packages. It is 0644 now, like `transaction.log` and dpkg's status file. It holds package names,
+versions, file paths, hashes and signatures. Only the owner can change it, and the temp file it is
+written through is still created with `O_EXCL`.
+
+- ⚠ **An existing database stays 0600 until ark next saves it**, which any install, remove, hold or
+  pin of an ark package does. Until then other users get an error.
+
+### Changed — nous 1.7.4 → 1.7.5
+
+Cut for this release, from what the first agnos run of `ark status` turned up. No signature changed,
+and ark's 564 tests passed on it before any ark source did. `cyrius.lock` was regenerated; only
+nous's commit pin and hash differ. Through it:
+
+- **ark finds marketplace packages on agnos.** nous called agnos's `stat` with Linux's arguments, so
+  every directory and file looked absent. Under QEMU, 1.7.4 found 0 with one package on the disk, and
+  1.7.5 finds 2 with two. The same fix covers recipes (nous CHANGELOG; not run through ark on agnos).
+- **A partial marketplace registry is reported.** nous skips a directory it cannot open and a
+  manifest it cannot parse, and now keeps the list (`nous_registry_problems`). `status`, `list` and
+  `search` fail and name the first path and the reason, and so does `info` for a name it did not
+  find.
+- **A failing `dpkg-query`, `apt-cache` or `apt-get` is an error.** A `dpkg-query` that could not
+  read its database used to look like a system with nothing installed.
+- ⚠ **`ark update` and `ark upgrade` now fail on a system with unmet dependencies**, because
+  `apt-get -s dist-upgrade` does. They used to report no updates.
+- ⚠ **Still open in nous:** `apt-cache show` exits 100 both for an unknown package and for a broken
+  apt cache, so `ark info` says "not found" for either.
+
+### Fixed — `ark verify` called every installed file altered
+
+The computed SHA-256 (a C string) was compared as a `Str`, so it never matched. On Linux and agnos,
+a package checked straight after its install reported "checksum mismatch" for every file. It passes
+now, and an altered file is still reported.
+
+### Fixed — other commands that reported success regardless
+
+| command | was | now |
+|---|---|---|
+| `list`, `search`, `info` | a failed query read as "nothing installed / found", exit 0 | the reason, exit 1 |
+| `list --flutter` (and the other filters) | counted every source; the header showed garbage bytes | counts that source and names it |
+| `update` | exit 0 after a failed check; "All packages up to date" with no source to ask | exit 1; "Nothing was checked: no update source" |
+| `upgrade` | "Nothing to upgrade (up to date, …)" with no source to ask | "Nothing was checked: no update source" |
+| `verify` | "No integrity issues found" for a package ark does not have, or an unreadable database | an error, exit 1; a new `Packages checked:` line |
+| `history` | "No transactions recorded" when the log cannot be read | an error, exit 1 |
+| `backup` | "Backup created" when nothing was written, which was always so if the cache directory did not exist | creates the directory; fails if a copy fails or there is nothing to copy |
+| `restore` | "Restored from" for any path, even one that does not exist | the same checks |
+| `hold`, `unhold`, `pin`, `unpin` | success when the database could not be saved; `unpin` counted packages that are not installed | an error, exit 1; the real count |
+
+- A `packages.json` the user may not read was taken for an empty database. It now counts as
+  unread: `list`, `status`, `verify` and the hold / pin commands fail rather than answer from nothing.
+- `ark backup` passed a mode where agnos's `mkdir` takes a path length. It uses `ark_mkdir` now.
+- ⚠ **Exit codes.** The cases above exited 0 before. Scripts that relied on that will see 1.
+- **Tests:** 117 new assertions, and one changed: it required the text "ark is operational" and now
+  requires its absence.
+- **The suite no longer depends on the host's apt.** The update-check test read nous's answer as a
+  list without checking for an error, so under nous 1.7.5 it crashed on a host whose `apt-get`
+  fails. It and the nous integration test now set apt's availability themselves. Checked with apt
+  absent, working and failing.
+
 ## [1.5.1] - 2026-11-13
 
 **cyrius 6.7.9 → 6.7.18, every lib and dep on the 6.7.18 bundled / pinned version, and the trust

@@ -93,13 +93,38 @@ make no network calls.
 
 ```bash
 ark search <query>              # search across sources
-ark list                        # installed packages
+ark list                        # how many packages are installed
 ark list --marketplace          # filter by source: --marketplace/--market, --system/--apt, --flutter
 ark info <package>              # package details
-ark status                      # version, strategy, marketplace/cache dirs
+ark status                      # version, strategy, backend, dirs, sources, package counts
 ark history [count]             # recent transactions
 ark verify [package]            # re-check installed files against stored SHA-256
 ```
+
+`ark status` names the configured system backend, lists only the sources this
+system can use, and takes its counts from the same list as `ark list`:
+
+```
+OK: === ark status ===
+  Version: 1.5.1
+  Strategy: SystemFirst
+  System backend: native
+  Marketplace dir: /var/lib/agnos/marketplace
+  Cache dir: /var/cache/agnos/ark
+---
+  Sources: system (native), marketplace
+  Marketplace packages: 2
+  Total: 2 package(s)
+```
+
+- A source that is not available, and has nothing installed, gets no count line.
+- **A command that cannot read its data prints an `ERROR:` line and exits non-zero.**
+  This covers `status`, `list`, `search`, `info`, `update`, `verify` and `history`.
+- The counts cover dpkg, the marketplace directory, and everything ark installed itself.
+  A `.ark` installed from a file is recorded as a marketplace package.
+- Any user can run `ark status` and `ark list`. If one reports that
+  `/var/lib/agnos/ark/packages.json` could not be read, ark 1.5.1 or earlier wrote it;
+  the next install or other change made as root fixes its permissions.
 
 ## Holds, pins, rollback, backup
 

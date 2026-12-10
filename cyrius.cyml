@@ -32,7 +32,7 @@ stdlib = ["string", "fmt", "alloc", "vec", "str", "slice", "syscalls", "io", "ar
 # builds the tag. Each tag below is the last one pinned to this cyrius.
 [deps.nous]
 git = "https://github.com/MacCracken/nous.git"
-tag = "1.7.4"
+tag = "1.7.5"
 modules = ["dist/nous.cyr"]
 
 # mela — AGNOS marketplace layer (signed/integrity-checked/transparency-logged).

@@ -741,7 +741,349 @@ fn test_manager() {
     var text = ark_output_to_display_string(ark_status(mgr));
     assert(str_contains(text, str_from("ark status")), "status header");
     assert(str_contains(text, str_from(ARK_VERSION_STR)), "version");
-    assert(str_contains(text, str_from("ark is operational")), "operational");
+    assert(str_contains(text, str_from("operational")) == 0, "no fixed 'operational' claim");
+}
+
+# =========================================================================
+# status / list: what is printed must be what was read
+# =========================================================================
+
+# A manager over marketplace dir `mkt` with the given backend. `apt` fixes whether
+# apt is available, so the result does not depend on the host running the suite.
+# The state files do not exist unless a test points at them.
+fn state_mgr(mkt, backend, apt) {
+    var cfg = ark_config_default();
+    store64(cfg + 40, str_from(mkt));
+    store64(cfg + 48, str_from("/tmp/ark-state-cache"));
+    acfg_set_db_path(cfg, str_from("/tmp/ark-state-none/packages.json"));
+    acfg_set_log_path(cfg, str_from("/tmp/ark-state-none/transaction.log"));
+    acfg_set_system_backend(cfg, backend);
+    var mgr = ark_mgr_new(cfg);
+    store64(amgr_resolver(mgr) + 24, sysdb_make(apt));
+    return mgr;
+}
+
+# Write <mkt>/installed/<name>/manifest.json.
+fn state_put_manifest(mkt, name, content) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, mkt);
+    str_builder_add_cstr(sb, "/installed/");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "/manifest.json");
+    var path = str_data(str_builder_build(sb));
+    apkg_mkdir_parents(path);
+    assert_eq(file_write_all(path, content, strlen(content)), strlen(content), "test manifest written");
+}
+
+fn has(text, needle) { return str_contains(text, str_from(needle)); }
+
+# Run a command the way main() does; the result carries the exit status.
+fn state_run(mgr, tag, package) {
+    var c = ark_cmd_new(tag);
+    acmd_set_package(c, str_from(package));
+    acmd_set_query(c, str_from(package));
+    return ark_execute(mgr, c);
+}
+
+fn test_status_empty() {
+    test_group("status: nothing installed");
+    # native on a host with no apt, no marketplace dir and no agpkg: agnos's case.
+    var mgr = state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0);
+    var r = state_run(mgr, CMD_STATUS, "");
+    var text = ares_message(r);
+    assert_eq(ares_success(r), 1, "nothing installed is not a failure");
+    assert(has(text, "System backend: native"), "native backend named");
+    assert(has(text, "Sources: system (native)"), "native source listed");
+    assert_eq(has(text, "apt"), 0, "apt not claimed");
+    assert_eq(has(text, "marketplace,"), 0, "absent marketplace not a source");
+    assert_eq(has(text, "Marketplace packages"), 0, "no count for an absent marketplace");
+    assert_eq(has(text, "System packages"), 0, "no count for an absent dpkg");
+    assert(has(text, "Total: 0 package(s)"), "total is the list's own 0");
+    assert_eq(has(text, "ERROR"), 0, "no error");
+
+    # An existing, empty marketplace is a source, and its 0 was read.
+    apkg_mkdir_p("/tmp/ark-state-empty/installed");
+    var text2 = ares_message(state_run(state_mgr("/tmp/ark-state-empty", BACKEND_NATIVE, 0), CMD_STATUS, ""));
+    assert(has(text2, "Sources: system (native), marketplace"), "present marketplace is a source");
+    assert(has(text2, "Marketplace packages: 0"), "a real 0 is printed");
+}
+
+fn test_status_counts() {
+    test_group("status: packages installed");
+    var mkt = "/tmp/ark-state-mkt";
+    state_put_manifest(mkt, "agent-a", "{\"agent\":{\"name\":\"agent-a\",\"version\":\"1.0.0\",\"description\":\"a\"},\"runtime\":\"native\"}");
+    state_put_manifest(mkt, "agent-b", "{\"agent\":{\"name\":\"agent-b\",\"version\":\"2.0.0\",\"description\":\"b\"},\"runtime\":\"native\"}");
+    state_put_manifest(mkt, "app-f", "{\"agent\":{\"name\":\"app-f\",\"version\":\"3.0.0\",\"description\":\"f\"},\"runtime\":\"flutter\"}");
+    var mgr = state_mgr(mkt, BACKEND_NATIVE, 0);
+    var text = ares_message(state_run(mgr, CMD_STATUS, ""));
+    assert(has(text, "Marketplace packages: 2"), "marketplace count");
+    assert(has(text, "Flutter apps: 1"), "flutter count");
+    assert(has(text, "Total: 3 package(s)"), "total");
+
+    # `ark list` reads the same list, so the numbers agree, filtered or not.
+    assert(has(ark_output_to_display_string(ark_list(mgr, 0 - 1)), "Total: 3 package(s)"), "list total agrees");
+    var lm = ark_output_to_display_string(ark_list(mgr, SOURCE_MARKETPLACE));
+    assert(has(lm, "Installed packages [marketplace]"), "list names the filtered source");
+    assert(has(lm, "Total: 2 package(s)"), "list --marketplace counts marketplace only");
+    assert(has(ark_output_to_display_string(ark_list(mgr, SOURCE_FLUTTER_APP)), "Total: 1 package(s)"), "list --flutter");
+    var ls = ark_output_to_display_string(ark_list(mgr, SOURCE_SYSTEM));
+    assert(has(ls, "No packages installed"), "list --system is empty here");
+
+    # dpkg rows, given directly: no test host can be assumed to have dpkg.
+    var rows = vec_new();
+    vec_push(rows, installed_pkg_new(str_from("curl"), str_from("8.0"), SOURCE_SYSTEM, 0, 1, 0));
+    vec_push(rows, installed_pkg_new(str_from("agent-a"), str_from("1.0.0"), SOURCE_MARKETPLACE, 0, 1, 0));
+    vec_push(rows, installed_pkg_new(str_from("zlib1g"), str_from("1.3"), SOURCE_SYSTEM, 0, 1, 0));
+    var t, v = Ok(rows);
+    var st = ark_output_to_display_string(ark_status_render(state_mgr(mkt, BACKEND_APT, 1), t, v));
+    assert(has(st, "System packages: 2"), "system count");
+    assert(has(st, "Marketplace packages: 1"), "marketplace count beside system");
+
+    # dpkg present and empty: a 0 that was read (a failed dpkg-query is an Err).
+    var et, ev = Ok(vec_new());
+    var se = ark_output_to_display_string(ark_status_render(state_mgr(mkt, BACKEND_APT, 1), et, ev));
+    assert(has(se, "System packages: 0"), "an empty dpkg database is a real 0");
+}
+
+fn test_status_backends() {
+    test_group("status: backend names");
+    var t, v = Ok(vec_new());
+    var apt = ark_output_to_display_string(ark_status_render(state_mgr("/tmp/ark-state-absent", BACKEND_APT, 1), t, v));
+    assert(has(apt, "System backend: apt\n"), "apt named");
+    assert(has(apt, "Sources: system (apt)"), "apt available");
+    assert_eq(has(apt, "cannot be used"), 0, "apt usable");
+
+    var noapt = ark_output_to_display_string(ark_status_render(state_mgr("/tmp/ark-state-absent", BACKEND_APT, 0), t, v));
+    assert(has(noapt, "System backend: apt\n"), "configured backend named though absent");
+    assert_eq(has(noapt, "system (apt)"), 0, "absent apt is not a source");
+    assert(has(noapt, "System backend apt cannot be used"), "absent apt reported");
+
+    # apt-agnos also needs its wrapper.
+    var am = state_mgr("/tmp/ark-state-absent", BACKEND_APT_AGNOS, 1);
+    acfg_set_apt_wrapper(amgr_config(am), str_from("/tmp/ark-state-no-wrapper"));
+    var aa = ark_output_to_display_string(ark_status_render(am, t, v));
+    assert(has(aa, "System backend: apt-agnos"), "apt-agnos named");
+    assert(has(aa, "apt wrapper not found: /tmp/ark-state-no-wrapper"), "missing wrapper reported");
+    acfg_set_apt_wrapper(amgr_config(am), str_from("/bin/sh"));
+    assert(has(ark_output_to_display_string(ark_status_render(am, t, v)), "Sources: system (apt-agnos)"), "apt-agnos available");
+
+    var nat = ark_output_to_display_string(ark_status_render(state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0), t, v));
+    assert(has(nat, "System backend: native"), "native named");
+    assert_eq(has(nat, "cannot be used"), 0, "native always usable");
+}
+
+fn test_status_failed_query() {
+    test_group("status: failed query");
+    # nous reports the failure.
+    var t, v = Err(str_from("dpkg-query was cut short"));
+    var out = ark_status_render(state_mgr("/tmp/ark-state-empty", BACKEND_APT, 1), t, v);
+    var text = ark_output_to_display_string(out);
+    assert(has(text, "ERROR: Installed packages could not be counted: dpkg-query was cut short"), "failure and reason shown");
+    assert_eq(has(text, "packages: "), 0, "no counts after a failure");
+    assert_eq(has(text, "Total"), 0, "no total after a failure");
+    assert_eq(ares_success(ark_output_result(out, vec_new())), 0, "status fails");
+    var lout = ark_list_render(0 - 1, t, v);
+    var ltext = ark_output_to_display_string(lout);
+    assert(has(ltext, "ERROR: Installed packages could not be read"), "list shows the failure");
+    assert_eq(has(ltext, "No packages installed"), 0, "list does not call it empty");
+    assert_eq(ares_success(ark_output_result(lout, vec_new())), 0, "list fails");
+
+    # nous leaves out a manifest it cannot parse, and says so only when asked.
+    var mkt = "/tmp/ark-state-bad";
+    state_put_manifest(mkt, "good", "{\"agent\":{\"name\":\"good\",\"version\":\"1.0.0\",\"description\":\"g\"}}");
+    state_put_manifest(mkt, "broken", "{ not json");
+    apkg_mkdir_p("/tmp/ark-state-bad/installed/no-manifest");
+    var mgr = state_mgr(mkt, BACKEND_NATIVE, 0);
+    var sr = state_run(mgr, CMD_STATUS, "");
+    assert_eq(ares_success(sr), 0, "status fails on an unreadable manifest");
+    assert(has(ares_message(sr), "invalid manifest at `/tmp/ark-state-bad/installed/broken/manifest.json`"), "status names the manifest");
+    assert_eq(has(ares_message(sr), "more)"), 0, "one problem, no tally");
+    state_put_manifest("/tmp/ark-state-bad2", "one", "{ not json");
+    state_put_manifest("/tmp/ark-state-bad2", "two", "{ not json");
+    state_put_manifest("/tmp/ark-state-bad2", "three", "{ not json");
+    var s3 = state_run(state_mgr("/tmp/ark-state-bad2", BACKEND_NATIVE, 0), CMD_STATUS, "");
+    assert(has(ares_message(s3), "(and 2 more)"), "the rest are counted");
+    assert_eq(ares_success(state_run(mgr, CMD_LIST, "")), 0, "list fails on an unreadable manifest");
+    assert_eq(ares_success(state_run(mgr, CMD_INFO, "absent")), 0, "info cannot call it not found");
+    var se = state_run(mgr, CMD_SEARCH, "good");
+    assert_eq(ares_success(se), 0, "search is incomplete");
+    assert(has(ares_message(se), "1 result(s)"), "search keeps what it found");
+    assert_eq(ares_success(state_run(mgr, CMD_INFO, "good")), 1, "info of a readable package works");
+
+    # A directory nous cannot open is not an empty one. Root can open anything.
+    if (sys_geteuid() != 0) {
+        apkg_mkdir_p("/tmp/ark-state-locked/installed");
+        sys_chmod("/tmp/ark-state-locked/installed", 0);
+        var lr = state_run(state_mgr("/tmp/ark-state-locked", BACKEND_NATIVE, 0), CMD_STATUS, "");
+        assert_eq(ares_success(lr), 0, "status fails on an unopenable registry");
+        assert(has(ares_message(lr), "registry I/O error at `/tmp/ark-state-locked/installed`"), "names the directory");
+        sys_chmod("/tmp/ark-state-locked/installed", 493);
+    }
+}
+
+# Packages ark installed itself are in PackageDb, not in nous's list.
+fn test_status_own_packages() {
+    test_group("status: packages ark installed");
+    # A real install of a real `.ark`, into a fresh database, then a new manager that
+    # reads the database back, as a later `ark status` would.
+    var db_path = "/tmp/ark-state-own/packages.json";
+    ark_unlink(db_path);
+    var mgr = state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0);
+    var cfg = amgr_config(mgr);
+    acfg_set_db_path(cfg, str_from(db_path));
+    acfg_set_log_path(cfg, str_from("/tmp/ark-state-own/transaction.log"));
+    mgr = ark_mgr_new(cfg);
+    store64(amgr_resolver(mgr) + 24, sysdb_make(0));
+    assert(has(ares_message(state_run(mgr, CMD_STATUS, "")), "Total: 0 package(s)"), "nothing before the install");
+    var ir = ark_install_local(mgr, str_from("tests/fixtures/sample-unsigned.ark"), str_from("/tmp/ark-state-own-root"));
+    assert_eq(ares_success(ir), 1, "fixture installs");
+    var mgr2 = ark_mgr_new(cfg);
+    store64(amgr_resolver(mgr2) + 24, sysdb_make(0));
+    var st = ares_message(state_run(mgr2, CMD_STATUS, ""));
+    assert(has(st, "Marketplace packages: 1"), "status counts it under its recorded source");
+    assert(has(st, "Total: 1 package(s)"), "and in the total");
+    var ls = ares_message(state_run(mgr2, CMD_LIST, ""));
+    assert(has(ls, "Total: 1 package(s)"), "list agrees");
+    assert_eq(has(ls, "No packages installed"), 0, "and does not call the system empty");
+    assert(has(ark_output_to_display_string(ark_list(mgr2, SOURCE_FLUTTER_APP)), "Total: 0 package(s)"), "filters apply to it");
+
+    # A database that cannot be read fails both, rather than leaving its packages out.
+    pdb_set_loaded_ok(amgr_db(mgr2), 0);
+    var sr = state_run(mgr2, CMD_STATUS, "");
+    assert_eq(ares_success(sr), 0, "status fails on an unread database");
+    assert(has(ares_message(sr), "package database could not be read: /tmp/ark-state-own/packages.json"), "and names it");
+    assert_eq(has(ares_message(sr), "Total"), 0, "with no total");
+    assert_eq(ares_success(state_run(mgr2, CMD_LIST, "")), 0, "list fails too");
+}
+
+fn test_merge_installed() {
+    test_group("installed list: merge");
+    var db = pkg_db_new();
+    pkg_db_register(db, db_entry_new(str_from("both"), str_from("2.0"), SOURCE_MARKETPLACE));
+    pkg_db_register(db, db_entry_new(str_from("curl"), str_from("9.0"), SOURCE_MARKETPLACE));
+    pkg_db_register(db, db_entry_new(str_from("base"), str_from("1.1"), SOURCE_SYSTEM));
+    pkg_db_register(db, db_entry_new(str_from("own"), str_from("1.0"), SOURCE_COMMUNITY));
+    var rows = vec_new();
+    vec_push(rows, installed_pkg_new(str_from("both"), str_from("1.0"), SOURCE_MARKETPLACE, 0, 1, 0));
+    # As nous hands it over: a name that is a slice, with no terminator after it.
+    vec_push(rows, installed_pkg_new(str_sub(str_from("curl\t8.0"), 0, 4), str_from("8.0"), SOURCE_SYSTEM, 0, 1, 0));
+    vec_push(rows, installed_pkg_new(str_sub(str_from("base\t1.0"), 0, 4), str_from("1.0"), SOURCE_SYSTEM, 0, 1, 0));
+    vec_push(rows, installed_pkg_new(str_from("only-nous"), str_from("3.0"), SOURCE_FLUTTER_APP, 0, 1, 0));
+    var m = ark_merge_installed(rows, db);
+    assert_eq(vec_len(m), 6, "a package in both records counts once");
+    assert_eq(ark_count_source(m, SOURCE_SYSTEM), 2, "dpkg curl and base");
+    assert_eq(ark_count_source(m, SOURCE_MARKETPLACE), 2, "both and ark's curl");
+    assert_eq(ark_count_source(m, SOURCE_FLUTTER_APP), 1, "nous-only row kept");
+    assert(str_eq(ip_name(vec_get(m, 0)), str_from("base")), "sorted by name");
+    assert(str_eq(ip_ver(vec_get(m, 0)), str_from("1.1")), "ark's record wins over dpkg's");
+    assert(str_eq(ip_ver(vec_get(m, 1)), str_from("2.0")), "and over the registry's");
+    assert_eq(vec_len(rows), 4, "nous's own list is not changed");
+    var t, v = Ok(m);
+    var st = ark_output_to_display_string(ark_status_render(state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0), t, v));
+    assert(has(st, "Community packages: 1"), "community packages get a line");
+    assert(has(st, "Total: 6 package(s)"), "the lines add up to the total");
+}
+
+# =========================================================================
+# Other commands that reported success whatever had happened
+# =========================================================================
+
+fn test_backup_restore_report() {
+    test_group("backup / restore report");
+    var mgr = state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0);
+    var cfg = amgr_config(mgr);
+    store64(cfg + 48, str_from("/tmp/ark-state-bk/deep/cache"));
+    var none = ark_backup(mgr);
+    assert_eq(ares_success(none), 0, "nothing to back up is not a backup");
+    assert(has(ares_message(none), "Nothing copied"), "backup says why");
+    assert_eq(ares_success(ark_restore(mgr, str_from("/tmp/ark-state-no-backup"))), 0, "restore from nowhere fails");
+
+    apkg_mkdir_p("/tmp/ark-state-live");
+    file_write_all("/tmp/ark-state-live/packages.json", "{\"packages\":{}}", 15);
+    acfg_set_db_path(cfg, str_from("/tmp/ark-state-live/packages.json"));
+    # The cache directory does not exist yet, as on a fresh system.
+    var b = ark_backup(mgr);
+    assert_eq(ares_success(b), 1, "backup of the database alone");
+    assert(str_starts_with(ares_message(b), str_from("Backup created: ")), "backup message unchanged");
+    var dir = str_sub(ares_message(b), 16, str_len(ares_message(b)) - 16);
+    var copy = path_join(dir, str_from("packages.json"));
+    assert_eq(file_exists(str_data(copy)), 1, "the backup is on disk");
+
+    acfg_set_db_path(cfg, str_from("/tmp/ark-state-new/state/packages.json"));
+    ark_unlink("/tmp/ark-state-new/state/packages.json");
+    assert_eq(ares_success(ark_restore(mgr, dir)), 1, "restore into a directory that does not exist yet");
+    assert_eq(file_exists("/tmp/ark-state-new/state/packages.json"), 1, "the restored file is on disk");
+    # A target that cannot be written: its parent is a file.
+    acfg_set_db_path(cfg, str_from("/tmp/ark-state-live/packages.json/x/packages.json"));
+    assert_eq(ares_success(ark_restore(mgr, dir)), 0, "a failed write is not a restore");
+}
+
+fn test_db_commands_report() {
+    test_group("verify / hold / pin report");
+    var mgr = state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0);
+    var one = vec_new();
+    vec_push(one, str_from("ghost"));
+    assert(has(ares_message(ark_unpin(mgr, one)), "0 package(s) unpinned"), "unpin counts only what is installed");
+    assert(has(ares_message(ark_hold(mgr, one)), "0 package(s) held"), "hold of an absent package");
+    var va = state_run(mgr, CMD_VERIFY, "");
+    assert_eq(has(ares_message(va), "No integrity issues found"), 0, "an empty database was not verified");
+    assert(has(ares_message(va), "Nothing was checked"), "verify says so");
+    assert_eq(ares_success(state_run(mgr, CMD_VERIFY, "ghost")), 0, "verify of an absent package fails");
+
+    file_write_all("/tmp/ark-state-live.txt", "x", 1);
+    var files = vec_new();
+    vec_push(files, str_from("/tmp/ark-state-live.txt"));
+    var e = db_entry_new(str_from("real"), str_from("1.0"), SOURCE_MARKETPLACE);
+    store64(e + 56, files);
+    pkg_db_register(amgr_db(mgr), e);
+    var vr = state_run(mgr, CMD_VERIFY, "real");
+    assert(has(ares_message(vr), "No integrity issues found"), "a checked package passes");
+    assert(has(ares_message(vr), "Packages checked: 1"), "and is counted");
+
+    # An unchanged file matches its recorded SHA-256 (here of "port=8080\n"), a changed
+    # one does not. Every hashed file read as a mismatch while the two were compared
+    # as different string types.
+    file_write_all("/tmp/ark-state-live.txt", "port=8080\n", 10);
+    pdbe_set_file_hash(e, str_from("/tmp/ark-state-live.txt"),
+      str_from("732322f37243042be9e5af21441ccfeed748f1cc2dacce6a9cc8cf31b4207083"));
+    assert(has(ares_message(state_run(mgr, CMD_VERIFY, "real")), "Issues found: 0"), "an intact file matches its hash");
+    file_write_all("/tmp/ark-state-live.txt", "port=9090\n", 10);
+    assert(has(ares_message(state_run(mgr, CMD_VERIFY, "real")), "checksum mismatch: /tmp/ark-state-live.txt"), "an altered file does not");
+
+    # A change that cannot be saved did not happen: the database's parent is a file.
+    store64(amgr_db(mgr) + 8, str_from("/tmp/ark-state-live.txt/db/packages.json"));
+    var real = vec_new();
+    vec_push(real, str_from("real"));
+    assert_eq(ares_success(ark_hold(mgr, real)), 0, "an unsaved hold is a failure");
+
+    # A database that could not be read is not an empty one.
+    pdb_set_loaded_ok(amgr_db(mgr), 0);
+    assert_eq(ares_success(state_run(mgr, CMD_VERIFY, "")), 0, "verify fails on an unread database");
+    assert_eq(ares_success(ark_pin(mgr, real, 0)), 0, "pin fails on an unread database");
+    if (sys_geteuid() != 0) {
+        file_write_all("/tmp/ark-state-locked.json", "{\"packages\":{}}", 15);
+        sys_chmod("/tmp/ark-state-locked.json", 0);
+        assert_eq(pdb_loaded_ok(pkg_db_load(str_from("/tmp/ark-state-locked.json"))), 0, "unreadable database is not empty");
+        assert_eq(ark_unreadable("/tmp/ark-state-locked.json"), 1, "exists but cannot be opened");
+        ark_unlink("/tmp/ark-state-locked.json");
+    }
+    assert_eq(pdb_loaded_ok(pkg_db_load(str_from("/tmp/ark-state-none/packages.json"))), 1, "absent database is empty");
+    assert_eq(ark_path_exists("/tmp/ark-state-live.txt"), 1, "path exists");
+    assert_eq(ark_path_exists("/tmp/ark-state-none/packages.json"), 0, "path absent");
+}
+
+fn test_update_no_source() {
+    test_group("update with no source");
+    var mgr = state_mgr("/tmp/ark-state-absent", BACKEND_NATIVE, 0);
+    var text = ares_message(state_run(mgr, CMD_UPDATE, ""));
+    assert(has(text, "Nothing was checked: no update source"), "update says nothing was asked");
+    assert_eq(has(text, "up to date"), 0, "and does not claim up to date");
+    assert(has(ares_message(ark_upgrade(mgr, vec_new())), "Nothing was checked"), "upgrade too");
+    acfg_set_marketplace_url(amgr_config(mgr), str_from("https://market.invalid"));
+    assert_eq(ark_has_update_source(mgr), 1, "a marketplace_url is a source");
+    # A failed check exits non-zero.
+    var t, v = Err(str_from("boom"));
+    assert_eq(ares_success(ark_output_result(ark_update_render(ark_output_new(), t, v), vec_new())), 0, "failed update check fails");
 }
 
 fn test_exec() {
@@ -1446,6 +1788,9 @@ fn test_check_updates() {
     store64(cfg2 + 56, str_from("/tmp/ark-cu-db.json"));
     store64(cfg2 + 64, str_from("/tmp/ark-cu-txn.log"));
     var mgr = ark_mgr_new(cfg2);
+    # Not this host's apt: since nous 1.7.5 an apt that fails (unmet dependencies, no
+    # apt-get) is an Err, and this test is about the marketplace.
+    store64(amgr_resolver(mgr) + 24, sysdb_make(0));
     pkg_db_register(amgr_db(mgr), db_entry_new(str_from("myagent"), str_from("1.0.0"), SOURCE_MARKETPLACE));
     var ups = ark_check_updates(mgr);
     var found = 0;
@@ -1466,6 +1811,8 @@ fn test_check_updates() {
     var inst2 = vec_new();
     vec_push(inst2, installed_pkg_new(str_from("agent2"), str_from("1.0.0"), SOURCE_MARKETPLACE, 0, 0, 0));
     var ups2_t, ups2 = resolver_check_updates(amgr_resolver(mgr), inst2, &t_check_avail_newer);
+    assert(is_ok(ups2_t), "the check ran");
+    if (is_err_result(ups2_t)) { return 0; }
     var got = 0;
     var j = 0;
     while (j < vec_len(ups2)) {
@@ -1492,7 +1839,7 @@ fn test_check_updates() {
     var nt, nv = _t_ok_pair(one);
     var ntext = ark_output_render(ark_update_render(ark_output_new(), nt, nv), 0);
     assert_eq(str_contains(ntext, str_from("up to date")), 0, "one update -> not up to date");
-    # The Result form agrees with the vec form on this host.
+    # The Result form agrees with the vec form.
     var rt, rv = ark_check_updates_r(mgr);
     assert(is_ok(rt), "ark_check_updates_r -> Ok here");
     assert_eq(vec_len(rv), vec_len(ark_check_updates(mgr)), "Result and vec forms agree");
@@ -1503,6 +1850,31 @@ fn _t_ok_pair(v) { return Ok(v); }
 
 # 1.1.2 review fixes — a failed load must not let a save wipe the on-disk DB,
 # and control bytes must escape to real \u00XX (not collapse to NUL).
+# Permission bits of `pathc` (Linux host; the suite does not run on agnos).
+fn file_perms(pathc) {
+    var st[256];
+    if (sys_stat(pathc, &st) != 0) { return 0 - 1; }
+    return load32(&st + STAT_MODE) & 511;
+}
+
+fn test_db_mode() {
+    test_group("db file mode");
+    var path = "/tmp/ark-state-mode/packages.json";
+    ark_unlink(path);
+    var db = pkg_db_load(str_from(path));
+    pkg_db_register(db, db_entry_new(str_from("x"), str_from("1.0"), SOURCE_MARKETPLACE));
+    assert_eq(pkg_db_save(db), 1, "saved");
+    # An ordinary 0644 file beside it, made now, so the same umask applies to both.
+    ark_unlink("/tmp/ark-state-mode/plain");
+    file_write_all("/tmp/ark-state-mode/plain", "x", 1);
+    assert_eq(file_perms(path), file_perms("/tmp/ark-state-mode/plain"), "the database is an ordinary 0644 file");
+    assert_eq(file_perms(path) & 18, 0, "and only its owner can write it");
+    # A database an earlier ark left 0600 becomes readable at the next save.
+    sys_chmod(path, 384);
+    assert_eq(pkg_db_save(pkg_db_load(str_from(path))), 1, "saved again");
+    assert_eq(file_perms(path), file_perms("/tmp/ark-state-mode/plain"), "an old 0600 database is replaced");
+}
+
 fn test_db_safety() {
     test_group("db_safety");
 
@@ -1564,6 +1936,8 @@ fn test_nous_integration() {
     var rdb = recipe_db_load(str_from("../zugot"));
     assert(rdb != 0, "zugot recipe DB loaded");
     resolver_with_recipes(r, rdb);
+    # Recipes and an empty marketplace only, whatever apt this host has.
+    store64(r + 24, sysdb_make(0));
 
     # Transitive resolve through the recipe-aware path (resolver_resolve alone
     # has no recipe fallback — only resolve_all_with_recipes does).
@@ -1585,7 +1959,7 @@ fn test_nous_integration() {
     }
     assert(found == 1, "curl present in the resolved plan (via recipe DB)");
 
-    # Search returns cleanly (no apt + empty marketplace here — just no crash).
+    # Search returns cleanly (no apt, empty marketplace: just no crash).
     var sr_t, sr = resolver_search(r, str_from("curl"));
     assert(is_err_result(sr_t) == 0, "search returns a clean Result");
 
@@ -1749,6 +2123,15 @@ fn test_main() {
     test_security();
     test_recipes();
     test_manager();
+    test_status_empty();
+    test_status_counts();
+    test_status_backends();
+    test_status_failed_query();
+    test_status_own_packages();
+    test_merge_installed();
+    test_backup_restore_report();
+    test_db_commands_report();
+    test_update_no_source();
     test_exec();
     test_system_backend();
     test_ark_package();
@@ -1763,6 +2146,7 @@ fn test_main() {
     test_upgrade_replace();
     test_db_roundtrip();
     test_db_safety();
+    test_db_mode();
     test_check_updates();
     test_portable();
     test_nous_integration();

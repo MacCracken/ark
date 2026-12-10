@@ -137,20 +137,48 @@ This section lists only what 6.6.5 itself changes.
   not load** under bayan 1.11 (cyrius 6.7.18), and ark then refuses every save
   (fail-closed). 1.5.1 stops writing one; an existing file needs the duplicate
   removed by hand. Only an `.ark` whose index lists a path twice produces one.
-- [ ] **`ark search` / `ark list` still read a failed nous query as "nothing found".**
-  1.5.1 fixed `ark update` / `ark upgrade` (they report the failure). Since nous
-  1.5.1 a failed apt query fails the whole search / list, marketplace results
-  included.
+- [x] **`ark search` / `ark list` still read a failed nous query as "nothing found".**
+  1.5.1 fixed `ark update` / `ark upgrade` (they report the failure). Done after
+  1.5.1 (CHANGELOG, Unreleased), along with `status` and `info`.
 - [ ] **Upstream, not ark's:**
-  - nous: the raw `syscall(SYS_STAT, …)` sites in `src/util.cyr` / `src/command.cyr`
-    read x86_64 Linux offsets on agnos (nous roadmap, 2.0.0 portability).
+  - ~~nous: the raw `syscall(SYS_STAT, …)` sites in `src/util.cyr` / `src/command.cyr`
+    read x86_64 Linux offsets on agnos.~~ Fixed in nous 1.7.5.
   - agnostik 1.12.3+: a failed allocation exits the process with 71 (`_stik_alloc`).
   - bayan 1.11: JSON parsing costs about 1.5x what it did. No ark bench parses
     JSON (`pkg_db_load` is unbenched).
 
+### Found after 1.5.1 (the `ark status` fix)
+- [x] **`ark list` and `ark status` did not count packages ark installed itself.** Both
+  now merge `PackageDb` into nous's list (`ark_installed_r`; CHANGELOG, Unreleased).
+- [x] **`packages.json` was 0600, so only root could count or verify ark's packages.** It
+  is 0644 now (CHANGELOG, Unreleased).
+- [ ] **`ark info` and `ark search` do not look in `PackageDb`**, so a package installed
+  from a `.ark` is "not found in any source".
+- [ ] **`ark list`, `ark search` and `ark info` print no packages**, only a total or a
+  header. The Rust version of `list` printed a row per package; `output_line_package`
+  exists and only `ark bazaar` uses it.
+- [ ] **`ark search --source <s>` is parsed and ignored** (`ark_search` never reads
+  `source_filter`).
+- [ ] **`ark verify` exits 0 when it finds a missing or altered file**, and the output
+  starts with `OK:`.
+- [ ] **`ark_format_plan` prints `apt-get` whatever the backend, and "Estimated size: 0
+  bytes"** (`iplan_add_size` has no caller). Only a test calls it: delete it, or lower
+  through `step_to_argv_be`.
+- [ ] **`pdbe_compute_file_hashes` / `pdbe_sign` / `pdbe_verify` store `hash_file`'s
+  cstr where a Str is read.** No CLI path reaches them with files. `ark verify` had the
+  same mix-up and is fixed.
+- [ ] **`ark update` skips marketplace packages silently when `PackageDb` cannot be
+  read** (an ark up to 1.5.1 wrote it 0600).
+- [x] **nous found nothing on agnos, and hid partial scans and failed apt commands.**
+  Fixed in nous 1.7.5, which ark now uses.
+- [ ] **Upstream, nous 1.7.5:**
+  - `apt-cache show` exits 100 both for an unknown package and for a broken apt cache,
+    so `ark info` says "not found" for either.
+  - `recipe_db_load` skips a recipe it cannot read without saying so (nous roadmap).
+
 ### Quality-gate caveats (carried)
 - [ ] Coverage **metric** — `cyrius coverage` is non-actionable; coverage is
-  evidenced by the suite (399 tests + fuzz), not a percentage.
+  evidenced by the suite (570 tests + fuzz), not a percentage.
 - [ ] End-to-end harness — build `.ark` → install → verify with a stubbed shakti
   (install→verify is covered; build-via-takumi is CI/hardware).
 - [ ] Benchmark trend stability across releases (`cyrius bench tests/ark.bcyr`).

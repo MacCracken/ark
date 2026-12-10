@@ -24,11 +24,11 @@ ark install <package> --system-backend native   # apt | apt-agnos | native (ADR 
 
 ark remove <package> [--purge] [--apply]    # remove (and optionally its config)
 ark search <query>                 # search across sources
-ark list [--marketplace]           # installed packages (--system / --flutter / --marketplace filters)
+ark list [--marketplace]           # count installed packages (--system / --flutter / --marketplace filters)
 ark info <package>                 # package details
 ark update                         # check for updates (apt + marketplace, when marketplace_url set)
 ark upgrade [<package>]            # upgrade all / specific pkgs — honors --dry-run/--apply, holds & pins; detects marketplace updates
-ark status                         # version, strategy, dirs
+ark status                         # version, strategy, system backend, available sources, package counts
 ark verify [<package>]             # re-check installed files vs stored SHA-256
 ark history [count]                # recent transactions
 ark hold/unhold <pkg>              # prevent / allow upgrades

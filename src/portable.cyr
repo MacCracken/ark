@@ -104,6 +104,29 @@ fn ark_symlink_supported() {
     #endif
 }
 
+# 1 when `pathc` names something that exists, readable or not. file_exists opens the
+# path, so a file the caller may not read counts as absent there. Host: 2-arg
+# SYS_STAT. agnos: 3-arg stat(path, pathlen, statbuf) (#33), a 48-byte record.
+fn ark_path_exists(pathc) {
+    var st[256];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (sys_stat(pathc, strlen(pathc), &st) == 0) { return 1; }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (sys_stat(pathc, &st) == 0) { return 1; }
+    return 0;
+    #endif
+}
+
+# 1 when `pathc` exists but cannot be opened. Loaders that treat "no file" as an
+# empty state use this to tell the two apart.
+fn ark_unreadable(pathc) {
+    if (ark_path_exists(pathc) == 0) { return 0; }
+    if (file_exists(pathc) == 1) { return 0; }
+    return 1;
+}
+
 # Read a whole file into a buffer sized to it; a Str over the bytes, or 0 when
 # the file is absent, empty, unreadable, or larger than the 64 MiB ceiling.
 # file_read_all stops at maxlen and gives no truncation signal, so the buffer

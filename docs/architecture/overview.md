@@ -17,7 +17,7 @@ ark (Cyrius binary; toolchain: the `cyrius` pin in cyrius.cyml)
   src/bazaar.cyr      -- community recipe catalog browse
   src/cli.cyr         -- parse_args, config load, confirmation, main()
   src/main.cyr        -- include barrel + entrypoint
-  tests/ark.tcyr      -- 453 assertions across the test groups (16 need ../zugot)
+  tests/ark.tcyr      -- 570 assertions across the test groups (16 need ../zugot)
   tests/ark.bcyr      -- benchmarks (manual timing)
   fuzz/ark.fcyr       -- fuzz harnesses (txn-log / pkg-name / CLI / JSON-escape / recipe)
 ```
@@ -82,7 +82,7 @@ reverses it. See [ADR 0001](../adr/0001-shakti-execution-backend.md) and
 [ADR 0002](../adr/0002-package-source-model.md).
 
 ### Portability shims (ark_* / src/portable.cyr)
-Host/AGNOS-divergent syscalls (`time`, `fsync`, `rename`, `unlink`, `symlink`)
+Host/AGNOS-divergent syscalls (`time`, `fsync`, `rename`, `unlink`, `mkdir`, `symlink`, `stat`)
 go through `#ifdef`-guarded wrappers so one source tree compiles for both
 x86_64-Linux and AGNOS, each resolving to the correct Sys number/ABI. See
 [ADR 0003](../adr/0003-syscall-portability-layer.md).
@@ -147,7 +147,7 @@ ark consumes single-file `dist/*.cyr` library bundles (pinned in `cyrius.lock`)
 plus the Cyrius stdlib. It never reimplements resolution, crypto, or transport.
 Versions as of 1.5.1 (cyrius 6.7.18); `cyrius.cyml` / `cyrius.lock` are authoritative.
 
-- **nous** (1.7.4, git) -- Dependency resolution across system / marketplace /
+- **nous** (1.7.5, git) -- Dependency resolution across system / marketplace /
   flutter / community; pluggable `resolver_check_updates` for update detection.
 - **mela** (1.5.2, git) -- Marketplace client (download, `/latest` resolve) +
   publisher keyring. ark can build a trust set from a keyring (only key versions
