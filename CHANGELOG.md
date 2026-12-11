@@ -5,11 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.3] - 2026-12-10
 
-**File modes**, so installed programs run, **and a marketplace package that ark refused can no longer be
-installed from the cache.** 570 → 732 passed / 0 failed. The 570 still pass; one test now sets up a trusted
-key first (below).
+**Installed programs run, and a marketplace cannot get an untrusted, swapped or older package past ark.**
+570 → 732 passed / 0 failed. The 570 still pass; one test now sets up a trusted key first (below).
+
+⚠ **Release this before any package built with takumi 1.1.5**, which writes `.ark` format 2. ark 1.5.2 and
+earlier refuse those.
 
 ### Added — files and directories get the mode the package records
 
@@ -106,11 +108,26 @@ become common.
 
 ### Size and benchmarks
 
-- **Binary** (`CYRIUS_DCE=1`, x86_64 Linux): 1,875,224 → **1,888,472 B**. agnos: 3,875,096 → **3,888,352 B**.
+- **Binary** (`CYRIUS_DCE=1`, x86_64 Linux): 1,875,224 → **1,888,480 B**. agnos: 3,875,096 → **3,888,352 B**.
 - **Warnings:** the same 3 as 1.5.2.
 - Installing a six-file package, 20 installs a run, median of 3 alternating runs: 17.56 → 17.65 ms each.
-- `cyrius bench tests/ark.bcyr`, median of 3 alternating runs: `config_default` 37,417 → 36,893 µs,
-  `db_integrity_20` 16,630 → 16,661 µs, `txn_begin_commit` 40,556 → 40,531 µs. All within the noise.
+
+`cyrius bench tests/ark.bcyr`, median of 3 alternating runs per side:
+
+| bench | 1.5.2 (µs) | 1.5.3 (µs) | Δ |
+|---|---|---|---|
+| cmd_create (100k) | 26,106 | 26,342 | +0.9 % |
+| config_default (100k) | 40,448 | 39,751 | −1.7 % |
+| source_to_str (100k) | 3,750 | 3,800 | +1.3 % |
+| group_meta_pkg (100k) | 5,586 | 5,590 | +0.1 % |
+| db_search_20 (10k) | 19,092 | 19,112 | +0.1 % |
+| db_total_size_20 (10k) | 5,955 | 5,904 | −0.9 % |
+| db_integrity_20 (10k) | 17,955 | 18,045 | +0.5 % |
+| txn_begin_commit (10k) | 42,151 | 41,784 | −0.9 % |
+| output_display (10k) | 6,518 | 6,532 | +0.2 % |
+
+- Nothing moved by 2 %. No bench installs a package.
+- Appended to `bench-history.csv` (tagged `2026-12-10-1.5.3`).
 
 ## [1.5.2] - 2026-12-10
 

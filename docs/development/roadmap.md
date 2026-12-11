@@ -2,7 +2,7 @@
 
 > Per-release detail lives in [CHANGELOG.md](../../CHANGELOG.md). This roadmap
 > tracks the *shape*: what has shipped, what's open, and the forward AGNOS /
-> sovereignty track. Current release: **1.5.2**.
+> sovereignty track. Current release: **1.5.3**.
 
 ## Shipped
 
@@ -60,8 +60,12 @@
   marketplace registry and `PackageDb`. `ark verify` no longer calls every file altered.
   Commands that could not read or write their data say so and exit non-zero.
   `packages.json` is 0644. nous 1.7.5 makes the marketplace registry work on agnos.
+- **1.5.3 (2026-12-10) — file modes, and what a marketplace may install.** ark reads `.ark` format 2
+  and gives each file the mode its package records. A setuid file needs a trusted signer or
+  `--allow-setuid` (ADR 0004). A marketplace package needs a trusted signer on every path, must be
+  the name and version asked for, and may not replace a newer one as "the latest" (ADR 0005).
 
-**Deps (1.5.2):** cyrius 6.7.18; nous 1.7.5, mela 1.5.2, agnostik 2.0.0 (git; bayan
+**Deps (1.5.3):** cyrius 6.7.18; nous 1.7.5, mela 1.5.2, agnostik 2.0.0 (git; bayan
 1.11.1 via nous, satisfied by the stdlib fold); sigil 3.13.15, sandhi 1.13.7, sankoch
 2.8.9, bayan 1.11.1, sakshi 2.5.10 (cyrius stdlib).
 
@@ -181,7 +185,7 @@ This section lists only what 6.6.5 itself changes.
     so `ark info` says "not found" for either.
   - `recipe_db_load` skips a recipe it cannot read without saying so (nous roadmap).
 
-### Found while adding file modes
+### Found at 1.5.3
 - [ ] **agnova needs a way to install shakti.** Its base install runs `ark install --dir` on packages
   that nothing signs yet, and ark now refuses an unsigned setuid file. Either shakti is signed and the
   installer image carries the key in `/etc/agnos/ark/trusted_keys`, or agnova passes `--allow-setuid`.

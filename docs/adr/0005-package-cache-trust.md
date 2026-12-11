@@ -1,6 +1,6 @@
 # 0005 — What may enter the package cache, and who must have signed it
 
-- **Status**: accepted
+- **Status**: accepted (ark 1.5.3)
 - **Date**: 2026-12-10
 - **See also**: [ADR 0002](0002-package-source-model.md) (package sources),
   [ADR 0004](0004-file-modes-and-setuid.md) (setuid files)

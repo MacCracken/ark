@@ -1,6 +1,6 @@
 # 0004 — Applying file modes, and who may install a setuid program
 
-- **Status**: accepted
+- **Status**: accepted (ark 1.5.3)
 - **Date**: 2026-12-10
 - **See also**: takumi [ADR 0016](https://github.com/MacCracken/takumi/blob/main/docs/adr/0016-file-modes.md)
   (the `.ark` v2 format, which records the modes)
