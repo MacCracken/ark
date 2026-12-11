@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+**A package with more than 16 MiB of files installs, up to 2000 MiB.** 732 → 769 passed / 0 failed.
+
+### Fixed
+
+- **ark refused every package that holds more than 16 MiB**, with "package read or verification failed", although
+  its own limit was 256 MiB. The decompressor it calls stops at 16 MiB unless told otherwise, and raw DEFLATE, which
+  `.ark` uses, had no way to say so. ark now reads it as a zlib stream, for which it can. No dependency changed.
+  In zugot this blocked five `secureyeoman` packages, and `cyrius` and others as soon as takumi can build them.
+- **A package that does not compress could not be read** once its file passed 128 MiB, whatever was in it. A `.ark`
+  file may now be up to 2047 MiB.
+
+### Changed
+
+- **The limit for a package's files is 2000 MiB, up from 256**, the same as takumi's. It is not a round 2 GiB because
+  the package is read into one block, and the allocator's largest is 2 GiB.
+- **ark says when size is the reason** a package is refused: "the package holds more than 2000 MiB of files, the
+  most this ark installs", or "the package file is larger than this ark reads (2047 MiB)". Running out of memory has
+  its own message too. Damage keeps the old one.
+- **`ark install --dir` no longer needs memory for every package at once.** Each package reuses the last one's.
+  Four packages of 256 MiB that do not compress peak at 520 MiB, the same as one. ark also used to reserve 128 MiB for any
+  package, however small; it now takes what the file needs.
+
+### Verification
+
+- New tests (`test_large_packages`): 16 MiB exactly, one byte more, and 18 MiB, read back byte for byte and
+  installed; both of ark's own limits and their messages; false lengths in the package refused as damage; memory
+  reused. Five mutants of the new code each fail a test.
+- **Real packages built by takumi:** 26 of the 27 zugot packages that takumi could not build before and the five
+  `secureyeoman` ones install into scratch roots. The installed `secureyeoman` is the published file, and the
+  installed `cyrius` runs. A package of exactly 2000 MiB of random data installs in 34 s with the same bytes,
+  and peaks at 4 GB: the file and what it holds are in memory together, so that nothing is written before every
+  hash is checked.
+- Binary (`CYRIUS_DCE=1`, x86_64 Linux): 1,888,480 → **1,909,208 B**. The same 3 warnings. Not run on agnos.
+
+### Known
+
+- A marketplace download is still limited to 100 MiB, by mela.
+
 ## [1.5.3] - 2026-12-10
 
 **Installed programs run, and a marketplace cannot get an untrusted, swapped or older package past ark.**

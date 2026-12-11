@@ -132,6 +132,14 @@ fn ark_path_mode(pathc) {
     return load32(&st + STAT_MODE) & 0xFFF;
 }
 
+# The size in bytes of the file `pathc` names, following a link, or -1 when it cannot
+# be asked.
+fn ark_file_size(pathc) {
+    var st[256];
+    if (xstat(pathc, &st) != 0) { return 0 - 1; }
+    return load64(&st + STAT_SIZE);
+}
+
 # Create a NEW file at `pathc` holding `len` bytes of `buf`, with permission bits
 # `mode` (07777), or with `mode` -1 the usual 0644 less the umask. Returns `len`,
 # or negative on failure; a name that already exists is a failure, a link included.

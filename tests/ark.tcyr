@@ -2199,6 +2199,163 @@ fn fm_forge(src, dst, path, mode, trailer) {
     return 0 - 1;
 }
 
+# --- packages past 16 MiB ---------------------------------------------
+
+fn lg_put(sb, v, n) {
+    var i = 0;
+    while (i < n) { str_builder_add_byte(sb, (v >> (8 * i)) & 0xFF); i = i + 1; }
+    return 0;
+}
+
+fn lg_raw(sb, ptr, n) { str_builder_add(sb, str_new(ptr, n)); return 0; }
+
+# Write an unsigned v2 package `big 1.0.0` to `path`: one file, /big.bin, 0644, holding the
+# `n` bytes at `data`. The data block's two lengths are written as `u_len` and `c_len`, or
+# as they are when those are LG_TRUE; the root hash is right either way, so a lie reaches
+# the reader.
+var LG_TRUE = 0x7FFFFFFFFFFFFFFF;
+
+fn lg_write(path, data, n, u_len, c_len) {
+    var cap = n / 8 + 65536;
+    var z = alloc(cap);
+    var zn = deflate_compress_level(data, n, z, cap, 6);
+    if (zn < 0) { return 0 - 1; }
+    if (u_len == LG_TRUE) { u_len = n; }
+    if (c_len == LG_TRUE) { c_len = zn; }
+    var sb = str_builder_new();
+    lg_put(sb, 0x4B524189, 4);
+    lg_put(sb, 2, 2);
+    lg_put(sb, ARK_FLAG_COMPRESSED, 2);
+    lg_put(sb, ARK_ALGO_DEFLATE, 1);
+    lg_put(sb, 6, 1);
+    lg_put(sb, ARK_ALGO_SHA256, 1);
+    lg_put(sb, 0, 5);
+    var man = "[[manifest]]\nname = \"big\"\nversion = \"1.0.0\"\nrelease = 1\n";
+    lg_put(sb, strlen(man), 4);
+    lg_raw(sb, man, strlen(man));
+    lg_put(sb, 1, 4);
+    lg_put(sb, ARK_FT_REGULAR, 1);
+    lg_put(sb, 1, 1);
+    lg_put(sb, 0x1A4, 2);
+    lg_put(sb, 8, 4);
+    lg_raw(sb, "/big.bin", 8);
+    lg_put(sb, n, 8);
+    var dg = alloc(32);
+    sha256_global_init();
+    var h = sha256_init();
+    sha256_update(h, data, n);
+    sha256_finalize(h, dg);
+    fl_free(h);
+    lg_raw(sb, dg, 32);
+    lg_put(sb, 0, 8);
+    lg_put(sb, u_len, 8);
+    lg_put(sb, c_len, 8);
+    lg_raw(sb, z, zn);
+    var body = str_builder_build(sb);
+    var bn = str_len(body);
+    var out = alloc(bn + 33);
+    memcpy(out, str_data(body), bn);
+    h = sha256_init();
+    sha256_update(h, out, bn);
+    sha256_finalize(h, out + bn);
+    fl_free(h);
+    store8(out + bn + 32, 0);
+    if (file_write_all(path, out, bn + 33) != bn + 33) { return 0 - 1; }
+    return bn + 33;
+}
+
+# 1 if the package at `path` reads and holds exactly the `n` bytes at `data`.
+fn lg_reads(path, data, n) {
+    var p = ark_pkg_read(path, ARK_MAX_FILE);
+    if (p == 0) { return 0; }
+    if (apkg_data_len(p) != n) { return 0; }
+    return memeq(apkg_data(p), data, n);
+}
+
+fn test_large_packages() {
+    test_group("large_packages");
+    var mib = 1048576;
+    var f = "/tmp/ark-large.ark";
+
+    # --- sankoch's 16 MiB guard is not ark's limit ---
+    var big = alloc(18 * mib);
+    var i = 0;
+    while (i < 18 * mib) { store64(big + i, i * 2654435761); i = i + 4096; }
+    assert(lg_write(f, big, 16 * mib, LG_TRUE, LG_TRUE) > 0, "write 16 MiB");
+    assert_eq(lg_reads(f, big, 16 * mib), 1, "16 MiB exactly reads, byte for byte");
+    assert(lg_write(f, big, 16 * mib + 1, LG_TRUE, LG_TRUE) > 0, "write 16 MiB + 1");
+    assert_eq(lg_reads(f, big, 16 * mib + 1), 1, "one byte more reads too");
+    var fn18 = lg_write(f, big, 18 * mib, LG_TRUE, LG_TRUE);
+    assert(fn18 > 0, "write 18 MiB");
+
+    var mgr = fm_mgr();
+    var r = ark_pkg_install(mgr, f, "/tmp/ark-fm/root", ARK_MAX_FILE);
+    assert_eq(ares_success(r), 1, "18 MiB installs");
+    assert_eq(ark_file_size("/tmp/ark-fm/root/big.bin"), 18 * mib, "the whole file is there");
+    assert_eq(fm_mode("/big.bin"), 0x1A4, "with its mode");
+    var before = alloc_used();
+    r = ark_pkg_install(mgr, f, "/tmp/ark-fm/root2", ARK_MAX_FILE);
+    assert_eq(ares_success(r), 1, "and again");
+    assert(alloc_used() - before < mib, "the second reuses the first one's memory");
+
+    # --- ark's own limits, and that it says which one ---
+    var why = alloc(8);
+    store64(why, 0);
+    assert_eq(ark_pkg_read(f, fn18 - 1, why), 0, "a file over max_len is refused");
+    assert(has(load64(why), "larger than this ark reads") == 1, "and the reason is its size");
+    store64(why, 0);
+    assert(ark_pkg_read(f, fn18, why) != 0, "a file of exactly max_len reads");
+    assert_eq(load64(why), 0, "with nothing to say");
+
+    assert(lg_write(f, big, 4096, ARK_MAX_DATA + 1, LG_TRUE) > 0, "claims 2000 MiB + 1");
+    assert_eq(ark_pkg_read(f, ARK_MAX_FILE, why), 0, "more than 2000 MiB of files is refused");
+    assert(has(load64(why), "more than 2000 MiB") == 1, "and the reason is their size");
+    r = ark_pkg_install(mgr, f, "/tmp/ark-fm/root3", ARK_MAX_FILE);
+    assert_eq(ares_success(r), 0, "install refuses it");
+    assert(has(ares_message(r), "more than 2000 MiB") == 1, "and tells the user why");
+
+    # --- a wrong length is damage, not size ---
+    var lies = vec_new();
+    vec_push(lies, ARK_MAX_DATA); vec_push(lies, 4097); vec_push(lies, 4095); vec_push(lies, 0 - 1);
+    i = 0;
+    while (i < vec_len(lies)) {
+        lg_write(f, big, 4096, vec_get(lies, i), LG_TRUE);
+        store64(why, 0);
+        assert_eq(ark_pkg_read(f, ARK_MAX_FILE, why), 0, "a false unpacked length is refused");
+        assert_eq(load64(why), 0, "without blaming the size");
+        i = i + 1;
+    }
+    lg_write(f, big, 4096, LG_TRUE, 0 - 1);
+    assert_eq(ark_pkg_read(f, ARK_MAX_FILE), 0, "a negative packed length is refused");
+    r = ark_pkg_install(mgr, f, "/tmp/ark-fm/root3", ARK_MAX_FILE);
+    assert(has(ares_message(r), "read or verification failed") == 1, "damage keeps its own message");
+
+    # --- the inflater alone ---
+    var src = alloc(5000);
+    var x = 1;
+    i = 0;
+    while (i < 5000) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        store8(src + i, 97 + ((x >> 59) & 15));
+        i = i + 1;
+    }
+    var c = alloc(8192);
+    var cn = deflate_compress_level(src, 5000, c, 8192, 6);
+    assert(cn > 100, "deflate fixture");
+    var d = alloc(6000);
+    assert_eq(apkg_inflate(c, cn, d, 5000), 1, "the right length");
+    assert_eq(memeq(d, src, 5000), 1, "the same bytes");
+    store8(d + 4999, 7);
+    assert_eq(apkg_inflate(c, cn, d, 4999), 0, "one byte more than declared");
+    assert_eq(load8(d + 4999) & 0xFF, 7, "nothing is written past the declared length");
+    assert_eq(apkg_inflate(c, cn, d, 5001), 0, "one byte less than declared");
+    assert_eq(apkg_inflate(c, cn - 1, d, 5000), 0, "cut short");
+    assert_eq(apkg_inflate(c, cn, d, 5000), 1, "and a failure leaves nothing behind for the next");
+
+    ark_unlink(f);
+    fm_sh("rm -rf /tmp/ark-fm");
+}
+
 fn test_file_modes() {
     test_group("file modes: reading a package");
     var p = ark_pkg_read("tests/fixtures/modes/signed.ark", 1048576);
@@ -2734,6 +2891,7 @@ fn test_main() {
     test_install_dir_batch();
     test_txn_log_reload();
     test_load_config_from();
+    test_large_packages();
     test_file_modes();
     test_cache_trust();
     test_package_identity();

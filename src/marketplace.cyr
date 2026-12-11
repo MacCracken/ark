@@ -209,5 +209,5 @@ fn ark_marketplace_install_arg(mgr, url, pkg_arg, root) {
         version = str_new(data + at + 1, n - at - 1);
     }
     var cache_dir = acfg_cache_dir(amgr_config(mgr));
-    return ark_marketplace_install(mgr, url, cache_dir, name, version, root, 134217728);
+    return ark_marketplace_install(mgr, url, cache_dir, name, version, root, ARK_MAX_FILE);
 }

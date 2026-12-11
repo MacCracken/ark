@@ -202,7 +202,7 @@ fn exec_native_step(mgr, step, record_txn) {
     var need_trusted = 0;
     if (tag == STEP_MARKETPLACE_INSTALL) { need_trusted = 1; }
     var want = ark_want_new(need_trusted, pkg, istep_ver(step));
-    return ark_pkg_install_inner(mgr, cpath, iroot, 134217728, record_txn, step_source(step), want);
+    return ark_pkg_install_inner(mgr, cpath, iroot, ARK_MAX_FILE, record_txn, step_source(step), want);
 }
 
 # Execute (or, when dry_run==1, describe) an InstallPlan.

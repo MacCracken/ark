@@ -42,9 +42,14 @@ enum ArkPkgFmt {
     ARK_FT_DIRECTORY = 1;
     ARK_FT_SYMLINK = 2;
     ARK_FT_CONFIG = 3;
-    # Decompression-bomb cap: reject a declared uncompressed size above 256 MiB
-    # before allocating, so a tiny `.ark` can't claim a huge `u_len`.
-    ARK_MAX_DATA = 268435456;
+    # Decompression-bomb cap: reject a declared uncompressed size above 2000 MiB
+    # before allocating, so a tiny `.ark` can't claim a huge `u_len`. takumi builds
+    # nothing past it.
+    ARK_MAX_DATA = 2097152000;
+    # The largest `.ark` file read, 2047 MiB: ARK_MAX_DATA that did not compress at
+    # all, and 47 MiB for the manifest and the index. It is read into one block, and
+    # the allocator refuses one past 2 GiB.
+    ARK_MAX_FILE = 2146435072;
 }
 
 # --- little-endian readers over a raw byte buffer ---------------------
@@ -300,15 +305,61 @@ fn apkg_v2_header_ok(buf) {
     return 1;
 }
 
+# Inflate the raw DEFLATE stream at `src` into exactly `dst_len` bytes at `dst`.
+# Returns 1, or 0 if the stream is damaged or is not that long.
+#
+# deflate_decompress would do it in one call, but it stops at 16 MiB of output
+# whatever `dst` holds: sankoch's guard for callers with no limit of their own. Ours
+# is `dst_len`, checked against ARK_MAX_DATA. sankoch takes a caller's limit for zlib
+# streams, and a zlib stream (RFC 1950) is DEFLATE between a 2-byte header and the
+# Adler-32 of the output, so this feeds it one. The checksum is ours and proves
+# nothing; the package's SHA-256 hashes do that.
+fn apkg_inflate(src, src_len, dst, dst_len) {
+    var ctx = zlib_dec_init_output_capped(dst, dst_len, dst_len);
+    if (ctx == 0) { return 0; }
+    var ok = 0;
+    var edge[8];
+    store8(&edge, 0x78);
+    store8(&edge + 1, 0x01);
+    if (zlib_dec_write(ctx, &edge, 2) == 2) {
+        if (zlib_dec_write(ctx, src, src_len) == src_len) {
+            var sum = adler32(dst, dst_len);
+            store8(&edge, sum >> 24);
+            store8(&edge + 1, sum >> 16);
+            store8(&edge + 2, sum >> 8);
+            store8(&edge + 3, sum);
+            if (zlib_dec_write(ctx, &edge, 4) == 4) { ok = 1; }
+        }
+    }
+    # Always: it is what ends the stream and lets the decoder go.
+    if (zlib_dec_finish(ctx) != dst_len) { return 0; }
+    return ok;
+}
+
+# Store the reason a package was not read (a cstr) as a Str at `*why`, if the caller
+# asked for one. Always 0, for `return apkg_unread(...)`.
+fn apkg_unread(why, text) {
+    if (why != 0) { store64(why, str_from(text)); }
+    return 0;
+}
+
 # Read + fully verify a `.ark` file. Returns an ark package handle on
 # success, or 0 if the file is malformed, the version is unknown, the
 # root hash mismatches, the signature fails, or any per-file content
-# hash mismatches. `max_len` caps the read (whole file buffered in
-# memory — see the ADR's size note).
-fn ark_pkg_read(path_cstr, max_len) {
-    var buf = alloc(max_len);
-    var flen = file_read_all(path_cstr, buf, max_len);
+# hash mismatches. `max_len` caps the file; what it holds is capped by
+# ARK_MAX_DATA. Both are buffered in memory whole, so that nothing is
+# written before every hash has been checked.
+# If a size was the reason, `*why` (when `why` is given) receives it as a Str;
+# otherwise `*why` is left alone. Both buffers come from allocator `pool` (0: the
+# process heap), and of the package handle only apkg_data points into them.
+fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
+    var flen = ark_file_size(path_cstr);
     if (flen < ARK_HEADER_LEN) { return 0; }
+    if (flen > max_len) { return apkg_unread(why, "ark: the package file is larger than this ark reads (2047 MiB)"); }
+    if (pool == 0) { pool = default_alloc(); }
+    var buf = alloc_via(pool, flen);
+    if (buf == 0) { return apkg_unread(why, "ark: not enough memory to read the package"); }
+    if (file_read_all(path_cstr, buf, flen) != flen) { return 0; }
 
     # Header: magic + version.
     if (apkg_u8(buf, 0) != 0x89) { return 0; }
@@ -419,15 +470,18 @@ fn ark_pkg_read(path_cstr, max_len) {
     if (off + 16 > r) { return 0; }
     var u_len = apkg_u64(buf, off); off = off + 8;
     var c_len = apkg_u64(buf, off); off = off + 8;
-    if (c_len > r) { return 0; }
+    if (c_len < 0 || c_len > r) { return 0; }
     if (off + c_len > r) { return 0; }
-    if (u_len > ARK_MAX_DATA) { return 0; }
+    if (u_len < 0) { return 0; }
+    if (u_len > ARK_MAX_DATA) {
+        return apkg_unread(why, "ark: the package holds more than 2000 MiB of files, the most this ark installs");
+    }
     var data = 0;
     if (u_len > 0) {
-        data = alloc(u_len);
+        data = alloc_via(pool, u_len);
+        if (data == 0) { return apkg_unread(why, "ark: not enough memory to unpack the package"); }
         if (compressed != 0) {
-            var n = deflate_decompress(buf + off, c_len, data, u_len);
-            if (n != u_len) { return 0; }
+            if (apkg_inflate(buf + off, c_len, data, u_len) != 1) { return 0; }
         } else {
             if (off + u_len > r) { return 0; }
             memcpy(data, buf + off, u_len);
@@ -572,14 +626,13 @@ fn apkg_is_ark_path(s) {
 }
 
 # CLI entry: install a local `.ark` file. `root_str` "" (or empty) installs
-# to the real root; a non-empty value stages under that directory. The
-# 128 MiB cap bounds the in-memory read (see the ADR's size note).
+# to the real root; a non-empty value stages under that directory.
 fn ark_install_local(mgr, path_str, root_str) {
     var root = "";
     if (root_str != 0) {
         if (str_len(root_str) > 0) { root = str_data(root_str); }
     }
-    return ark_pkg_install(mgr, str_data(path_str), root, 134217728);
+    return ark_pkg_install(mgr, str_data(path_str), root, ARK_MAX_FILE);
 }
 
 # Concatenate install_root + package path into a fresh cstr. Package
@@ -886,10 +939,12 @@ fn apkg_signer_refusal(p, config, need_trusted) {
 # Read + verify a `.ark` and apply every rule about who signed it and what it is.
 # `want` (ark_want_new) is the package ark is looking for, or 0 for a file the user
 # named, which may be anything. Returns the package, or 0 with the reason (a Str) at
-# `*why`. Changes nothing on disk.
-fn ark_pkg_open(config, ark_path_cstr, max_len, want, why) {
-    var p = ark_pkg_read(ark_path_cstr, max_len);
+# `*why`. Changes nothing on disk. `pool` is as in ark_pkg_read.
+fn ark_pkg_open(config, ark_path_cstr, max_len, want, why, pool = 0) {
+    store64(why, 0);
+    var p = ark_pkg_read(ark_path_cstr, max_len, why, pool);
     if (p == 0) {
+        if (load64(why) != 0) { return 0; }
         var pv = ark_pkg_file_format(ark_path_cstr);
         if (pv > ARK_FORMAT_VERSION) {
             var vsb = str_builder_new();
@@ -915,12 +970,26 @@ fn ark_pkg_open(config, ark_path_cstr, max_len, want, why) {
     return p;
 }
 
+# Where ark_pkg_install_inner reads and unpacks a package. `alloc` never gives memory back, and
+# one `ark install --dir` can install a whole base system, so each package reuses
+# the last one's. Nothing recorded about a package points into it.
+var _apkg_pool = 0;
+
+fn _apkg_pool_fresh() {
+    if (_apkg_pool == 0) {
+        _apkg_pool = arena_allocator_growable(1048576);
+    } else {
+        reset_via(_apkg_pool);
+    }
+    return _apkg_pool;
+}
+
 # ark_pkg_open the `.ark` at `ark_path_cstr`, then install it: see
 # ark_pkg_install_opened for `record_txn` and `install_root_cstr`, and
 # ark_pkg_open for `want`.
 fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_txn, source, want) {
     var why = alloc(8);
-    var p = ark_pkg_open(amgr_config(mgr), ark_path_cstr, max_len, want, why);
+    var p = ark_pkg_open(amgr_config(mgr), ark_path_cstr, max_len, want, why, _apkg_pool_fresh());
     if (p == 0) { return ark_result_new(0, load64(why), vec_new(), source); }
     return ark_pkg_install_opened(mgr, p, install_root_cstr, record_txn, source);
 }
