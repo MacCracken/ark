@@ -2,7 +2,7 @@
 
 > Per-release detail lives in [CHANGELOG.md](../../CHANGELOG.md). This roadmap
 > tracks the *shape*: what has shipped, what's open, and the forward AGNOS /
-> sovereignty track. Current release: **1.5.3**.
+> sovereignty track. Current release: **1.5.4**.
 
 ## Shipped
 
@@ -64,8 +64,11 @@
   and gives each file the mode its package records. A setuid file needs a trusted signer or
   `--allow-setuid` (ADR 0004). A marketplace package needs a trusted signer on every path, must be
   the name and version asked for, and may not replace a newer one as "the latest" (ADR 0005).
+- **1.5.4 (2026-12-10) — large packages.** ark installs a package with up to 2000 MiB of files; it refused any with
+  more than 16, though its own limit was 256. It says when size is the reason, and a batch install no
+  longer keeps every package in memory.
 
-**Deps (1.5.3):** cyrius 6.7.18; nous 1.7.5, mela 1.5.2, agnostik 2.0.0 (git; bayan
+**Deps (1.5.4):** cyrius 6.7.18; nous 1.7.5, mela 1.5.2, agnostik 2.0.0 (git; bayan
 1.11.1 via nous, satisfied by the stdlib fold); sigil 3.13.15, sandhi 1.13.7, sankoch
 2.8.9, bayan 1.11.1, sakshi 2.5.10 (cyrius stdlib).
 
@@ -206,12 +209,17 @@ This section lists only what 6.6.5 itself changes.
 - [ ] **Turn `require_signed` on for the native backend** once base packages are signed (ADR 0005).
 - [ ] **Directory modes on agnos.** Its `mkdir` takes no mode and there is no `chmod`, so a directory that
   should be 0700 is 0755. ark warns. Needs a kernel call.
+- [ ] **A package over 2000 MiB.** The file and what it holds are in memory together, each in one block, and the
+  allocator's largest block is 2 GiB. It needs a reader that checks and writes in pieces.
+- [ ] **`apkg_inflate` wraps DEFLATE as a zlib stream**, because the stdlib's sankoch (2.8.9) takes a caller's limit
+  only there. sankoch 2.10.0 has a streaming DEFLATE decoder; use it once cyrius carries one that new. (A
+  `[deps.sankoch]` of ark's own does not work: mela asks for the stdlib's by name, and that one wins.)
 - [ ] **cyrius has no name for agnos's `AO_MODE`** (open's create mode, kernel 1.57.18), so
   `ark_create_file` spells out the bit.
 
 ### Quality-gate caveats (carried)
 - [ ] Coverage **metric** — `cyrius coverage` is non-actionable; coverage is
-  evidenced by the suite (732 tests + fuzz), not a percentage.
+  evidenced by the suite (769 tests + fuzz), not a percentage.
 - [ ] End-to-end harness — build `.ark` → install → verify with a stubbed shakti
   (install→verify is covered; build-via-takumi is CI/hardware).
 - [ ] Benchmark trend stability across releases (`cyrius bench tests/ark.bcyr`).

@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.5.4] - 2026-12-10
 
 **A package with more than 16 MiB of files installs, up to 2000 MiB.** 732 → 769 passed / 0 failed.
 
@@ -39,7 +39,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   installed `cyrius` runs. A package of exactly 2000 MiB of random data installs in 34 s with the same bytes,
   and peaks at 4 GB: the file and what it holds are in memory together, so that nothing is written before every
   hash is checked.
-- Binary (`CYRIUS_DCE=1`, x86_64 Linux): 1,888,480 → **1,909,208 B**. The same 3 warnings. Not run on agnos.
+- Binary (`CYRIUS_DCE=1`, x86_64 Linux): 1,888,480 → **1,909,208 B**. The same 3 warnings. It
+  builds for agnos and has not been run there.
+
+`cyrius bench tests/ark.bcyr`, median of 3 alternating runs per side:
+
+| bench | 1.5.3 (µs) | 1.5.4 (µs) | Δ |
+|---|---|---|---|
+| cmd_create (100k) | 25,575 | 25,348 | −0.9 % |
+| config_default (100k) | 38,499 | 38,533 | +0.1 % |
+| source_to_str (100k) | 3,682 | 3,686 | +0.1 % |
+| group_meta_pkg (100k) | 5,419 | 5,419 | +0.0 % |
+| db_search_20 (10k) | 18,548 | 18,556 | +0.0 % |
+| db_total_size_20 (10k) | 5,766 | 5,794 | +0.5 % |
+| db_integrity_20 (10k) | 17,489 | 17,344 | −0.8 % |
+| txn_begin_commit (10k) | 40,871 | 41,193 | +0.8 % |
+| output_display (10k) | 6,316 | 6,209 | −1.7 % |
+
+- Nothing moved by 2 %. No bench installs a package. Appended to `bench-history.csv` (tagged `2026-12-10-1.5.4`).
 
 ### Known
 

@@ -147,7 +147,7 @@ due to compiler stdin pipe limitation with dot notation.
 
 ark consumes single-file `dist/*.cyr` library bundles (pinned in `cyrius.lock`)
 plus the Cyrius stdlib. It never reimplements resolution, crypto, or transport.
-Versions as of 1.5.3 (cyrius 6.7.18); `cyrius.cyml` / `cyrius.lock` are authoritative.
+Versions as of 1.5.4 (cyrius 6.7.18); `cyrius.cyml` / `cyrius.lock` are authoritative.
 
 - **nous** (1.7.5, git) -- Dependency resolution across system / marketplace /
   flutter / community; pluggable `resolver_check_updates` for update detection.
