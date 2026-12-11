@@ -22,6 +22,7 @@ and (optionally) an Ed25519 **signature** over that root hash. The test fixture
 ```bash
 $ ark install ./tests/fixtures/sample-signed.ark --root /tmp/demo
 OK: Installed myapp 2.1.0 (2 files)
+WARN: myapp: an old package (.ark format 1) with no file modes: its files are 0644, so its programs cannot run. Rebuild it with takumi
 
 $ ls -R /tmp/demo
 /tmp/demo/etc/app.conf
@@ -39,7 +40,11 @@ Omit it to install to the real root (`/`), which requires appropriate privilege.
    the install aborts before touching disk (returns a clean error, no partial
    write).
 2. **Materialize** each entry under the root, honoring its type — directories
-   (`mkdir -p`), regular/config files (write the verified bytes), symlinks.
+   (`mkdir -p`), regular/config files (write the verified bytes), symlinks — and
+   its mode, if the package records one. This fixture is from before they did;
+   `tests/fixtures/modes/signed.ark` has one of each, with a setuid file, so it
+   needs a trusted key or `--allow-setuid`
+   ([ADR 0004](../adr/0004-file-modes-and-setuid.md)).
 3. **Register** the package in `PackageDb` with its version, file list, per-file
    hashes, and signature.
 4. **Record** an install transaction (begin → op → commit).

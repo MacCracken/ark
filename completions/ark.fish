@@ -8,6 +8,7 @@ complete -c ark -n "not __fish_seen_subcommand_from $commands" -a "$commands"
 # install
 complete -c ark -n "__fish_seen_subcommand_from install" -s f -l force -d "Force reinstall"
 complete -c ark -n "__fish_seen_subcommand_from install" -s g -l group -d "Install group" -xa "desktop ai ml shell edge iot"
+complete -c ark -n "__fish_seen_subcommand_from install" -l allow-setuid -d "Allow setuid files without a trusted signature"
 
 # remove
 complete -c ark -n "__fish_seen_subcommand_from remove" -l purge -d "Purge configuration files"

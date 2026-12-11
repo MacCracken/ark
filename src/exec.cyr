@@ -172,7 +172,10 @@ fn ark_apply_or_describe(mgr, iplan, describe_result) {
 # (ADR 0002). Install steps materialize the package's `.ark` from the local
 # cache (cache_dir/<name>-<version>.ark); remove steps unregister + unlink from
 # the PackageDb store. The staging root is ArkConfig.native_root ("" = real
-# root). record_txn==0 → the caller (exec_plan) owns the plan-wide txn.
+# root). record_txn==0 → the caller (exec_plan) owns the plan-wide txn. A
+# marketplace/community package must be signed by a trusted key, as with
+# --marketplace; a system one follows require_signed. Either must be the package
+# the step names (ADR 0005).
 fn exec_native_step(mgr, step, record_txn) {
     var config = amgr_config(mgr);
     var nroot = acfg_native_root(config);
@@ -196,7 +199,10 @@ fn exec_native_step(mgr, step, record_txn) {
         str_builder_add(em, cache_dir);
         return ark_result_new(0, str_builder_build(em), vec_new(), step_source(step));
     }
-    return ark_pkg_install_inner(mgr, cpath, iroot, 134217728, record_txn, step_source(step));
+    var need_trusted = 0;
+    if (tag == STEP_MARKETPLACE_INSTALL) { need_trusted = 1; }
+    var want = ark_want_new(need_trusted, pkg, istep_ver(step));
+    return ark_pkg_install_inner(mgr, cpath, iroot, 134217728, record_txn, step_source(step), want);
 }
 
 # Execute (or, when dry_run==1, describe) an InstallPlan.
@@ -211,6 +217,7 @@ fn exec_plan(mgr, iplan, dry_run) {
     if (n == 0) {
         return ark_result_new(1, str_from("Nothing to do (empty plan)"), affected, SOURCE_UNKNOWN);
     }
+    var notes = vec_new();   # what the native steps want the user to see
 
     var config = amgr_config(mgr);
     var shakti_path = acfg_shakti_path(config);
@@ -248,6 +255,9 @@ fn exec_plan(mgr, iplan, dry_run) {
                 var nop = txn_op_new(step_op_type(step), pkg, istep_ver(step), step_source(step));
                 txn_log_add_op(log, tid, nop);
                 var nres = exec_native_step(mgr, step, 0);
+                var nn = ares_notes(nres);
+                var k = 0;
+                while (k < vec_len(nn)) { vec_push(notes, vec_get(nn, k)); k = k + 1; }
                 if (ares_success(nres) == 1) {
                     txn_log_mark_op_complete(log, tid, pkg);
                     vec_push(affected, pkg);
@@ -255,7 +265,7 @@ fn exec_plan(mgr, iplan, dry_run) {
                     var nfail = ares_message(nres);
                     txn_log_mark_op_failed(log, tid, pkg, nfail);
                     txn_log_fail(log, tid, nfail);
-                    return ark_result_new(0, nfail, affected, step_source(step));
+                    return ark_result_add_notes(ark_result_new(0, nfail, affected, step_source(step)), notes);
                 }
             }
         } else {
@@ -282,7 +292,7 @@ fn exec_plan(mgr, iplan, dry_run) {
                     var efail = str_builder_build(em);
                     txn_log_mark_op_failed(log, tid, pkg, efail);
                     txn_log_fail(log, tid, efail);
-                    return ark_result_new(0, efail, affected, step_source(step));
+                    return ark_result_add_notes(ark_result_new(0, efail, affected, step_source(step)), notes);
                 }
             }
         }
@@ -295,5 +305,5 @@ fn exec_plan(mgr, iplan, dry_run) {
         str_builder_add_int(sb, n);
         str_builder_add_cstr(sb, " step(s) successfully");
     }
-    return ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN);
+    return ark_result_add_notes(ark_result_new(1, str_builder_build(sb), affected, SOURCE_UNKNOWN), notes);
 }

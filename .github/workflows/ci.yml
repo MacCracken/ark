@@ -60,6 +60,32 @@ jobs:
           ./build/ark --no-color install --apply --no-confirm --root "$root" tests/fixtures/sample-signed.ark
           test -f "$root/usr/bin/app"
           test "$(wc -l < "$root/var/lib/agnos/ark/transaction.log")" -eq 1
+          # File modes (ADR 0004): an untrusted setuid file is refused unless allowed.
+          modes="$(mktemp -d)"
+          if ./build/ark --no-color install --root "$modes" tests/fixtures/modes/unsigned.ark; then exit 1; fi
+          test ! -e "$modes/usr"
+          ./build/ark --no-color install --allow-setuid --root "$modes" tests/fixtures/modes/unsigned.ark
+          test "$(stat -c %a "$modes/usr/bin/suid" "$modes/usr/bin/run" "$modes/etc/modes.conf" | xargs)" = "4755 755 644"
+          # A marketplace package that ark refuses must not stay in the cache, where
+          # installing it by name would find it (ADR 0005).
+          mkt="$(mktemp -d)"
+          mkdir -p "$mkt/srv/v1/packages/myapp/2.1.0"
+          cp tests/fixtures/sample-signed.ark "$mkt/srv/v1/packages/myapp/2.1.0/download"
+          echo '{"name":"myapp","version":"2.0.0","description":"d","category":"Utility",' \
+            '"publisher":{"name":"p","key_id":"k"}}' > "$mkt/srv/v1/packages/myapp/latest"
+          printf '[ark]\ncache_dir = "%s/cache"\n' "$mkt" > "$mkt/ark.toml"
+          python3 -m http.server 8111 --bind 127.0.0.1 --directory "$mkt/srv" > "$mkt/log" 2>&1 &
+          sleep 2
+          if ARK_CONFIG="$mkt/ark.toml" ./build/ark --no-color install myapp@2.1.0 \
+            --marketplace http://127.0.0.1:8111 --root "$mkt/root"; then exit 1; fi
+          # Nor may its idea of the latest version take an installed 2.1.0 back to 2.0.0.
+          ARK_CONFIG="$mkt/ark.toml" ./build/ark --no-color install myapp \
+            --marketplace http://127.0.0.1:8111 --root "$root" > "$mkt/latest" 2>&1 || true
+          cat "$mkt/latest"
+          grep -q 'myapp 2.1.0 is installed, and the marketplace says the latest is 2.0.0' "$mkt/latest"
+          kill $!
+          grep -q 'download HTTP/1.* 200' "$mkt/log"
+          test -z "$(ls -A "$mkt/cache")"
 
       - name: Test
         run: cyrius test tests/ark.tcyr

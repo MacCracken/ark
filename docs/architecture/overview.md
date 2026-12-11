@@ -55,7 +55,7 @@ ark_execute(mgr, cmd)
     +-- bazaar --> community catalog browse (local)
     |
     v
-ArkResult { success, message, packages_affected, source }
+ArkResult { success, message, packages_affected, source, notes }
     |
     v
 ark_output_render(output, color) --> stdout
@@ -113,8 +113,8 @@ due to compiler stdin pipe limitation with dot notation.
 | ArkOutputLine | 64B | tag, text, name, version, source, description, key, value |
 | InstallStep | 32B | tag, package, version, purge |
 | InstallPlan | 24B | steps, requires_root, estimated_size_bytes |
-| ArkResult | 32B | success, message, packages_affected, source |
-| ArkConfig | 136B | strategy, confirm_sys, confirm_rm, auto_update, color, mkt_dir, cache_dir, db_path, log_path, shakti_path, apply, trust_keys, require_signed, system_backend, apt_wrapper, native_root, marketplace_url |
+| ArkResult | 40B | success, message, packages_affected, source, notes (printed as `WARN:` lines) |
+| ArkConfig | 144B | strategy, confirm_sys, confirm_rm, auto_update, color, mkt_dir, cache_dir, db_path, log_path, shakti_path, apply, trust_keys, require_signed, system_backend, apt_wrapper, native_root, marketplace_url, allow_setuid |
 | TransactionOp | 56B | op_type, package, version, source, status, error, from_version |
 | Transaction | 56B | id, started_at, completed_at, status, error_msg, operations, user |
 | TransactionLog | 32B | transactions, next_id, log_path, index |
@@ -139,6 +139,8 @@ due to compiler stdin pipe limitation with dot notation.
 - **JSON escaping**: All serialized fields escaped to prevent injection
 - **Locked log writes**: file_append_locked() for concurrent safety
 - **Atomic DB writes**: temp+rename pattern for crash safety
+- **Checked before cached**: a marketplace download is a `.part` file until its signer
+  has been checked, then renamed into the cache (ADR 0005)
 - **Input sanitization**: CLI args validated before processing
 
 ## Dependencies

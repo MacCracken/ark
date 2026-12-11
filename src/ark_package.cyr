@@ -1,9 +1,10 @@
 # =========================================================================
-# ark_package.cyr — reader for the takumi `.ark` v1 package format.
+# ark_package.cyr — reader and installer for takumi's `.ark` packages (v1, v2).
 #
 # takumi builds and writes `.ark` packages (see takumi
-# docs/adr/0001-ark-binary-format.md and src/ark_format.cyr); ark is the
-# consumer and needs a matching reader. This module reads a `.ark` file,
+# docs/adr/0001-ark-binary-format.md, 0016-file-modes.md and
+# src/ark_format.cyr); ark is the consumer and needs a matching reader: a change
+# to the format needs both. This module reads a `.ark` file,
 # verifies its integrity (SHA-256 root hash over the whole prefix) and
 # optional ed25519 signature, parses the manifest + file index, inflates
 # the DEFLATE data block, and re-verifies every per-file content hash.
@@ -17,6 +18,7 @@
 #   MANIFEST:     u32 len | TOML text ([[manifest]] table, escaped)
 #   FILE-INDEX:   u32 count | entries (sorted by path):
 #                   u8 file_type | u8 eflags(bit0 has_sha,bit1 has_target)
+#                   | u16 mode (v2 only: permission bits, apkg_mode_ok)
 #                   | u32 path_len | path | u64 size
 #                   | [32B sha256] | [u32 tlen | target] | u64 data_offset
 #   DATA:         u64 uncompressed_len | u64 compressed_len | deflate bytes
@@ -29,7 +31,10 @@
 
 # --- format constants (mirror takumi's ArkFmt) -----------------------
 enum ArkPkgFmt {
-    ARK_FORMAT_VERSION = 1;
+    ARK_FORMAT_V1 = 1;         # no file modes
+    ARK_FORMAT_VERSION = 2;    # what takumi writes
+    ARK_ALGO_DEFLATE = 1;
+    ARK_ALGO_SHA256 = 1;
     ARK_FLAG_SIGNED = 1;
     ARK_FLAG_COMPRESSED = 2;
     ARK_HEADER_LEN = 16;
@@ -66,26 +71,73 @@ fn apkg_man_license(m) { return load64(m + 80); }
 fn apkg_man_groups(m) { return load64(m + 88); }
 fn apkg_man_depends(m) { return load64(m + 96); }
 
+# --- file modes (takumi ADR 0016) -------------------------------------
+enum ApkgMode {
+    APKG_MODE_SETID = 0xC00;   # 06000: setuid | setgid
+    APKG_MODE_DIR = 0x1ED;     # 0755
+}
+
+# 1 if an entry of type `ft` may carry `mode`. The same rule as takumi's
+# ark_mode_ok, which the writer enforces: change both together.
+fn apkg_mode_ok(ft, mode) {
+    if (mode < 0 || mode > 0xFFF) { return 0; }
+    if (ft == ARK_FT_SYMLINK) {
+        if (mode == 0) { return 1; }
+        return 0;
+    }
+    if (ft == ARK_FT_DIRECTORY) {
+        if ((mode & 0x800) != 0) { return 0; }     # setuid means nothing here
+        return 1;
+    }
+    if ((mode & 0x200) != 0) { return 0; }         # nor sticky on a file
+    if ((mode & APKG_MODE_SETID) != 0) {
+        if ((mode & 0x12) != 0) { return 0; }      # setuid/setgid and writable by others
+    }
+    return 1;
+}
+
+# Append a mode as ls and chmod write it: 0755, 4755. "unknown" below 0.
+fn apkg_add_mode(sb, mode) {
+    if (mode < 0) { str_builder_add_cstr(sb, "unknown"); return 0; }
+    var shift = 9;
+    while (shift >= 0) {
+        str_builder_add_int(sb, (mode >> shift) & 7);
+        shift = shift - 3;
+    }
+    return 0;
+}
+
 # --- file-entry model -------------------------------------------------
 # path(0) sha_hex(8) size(16) file_type(24) symlink_target(32)
-# data_offset(40)  => 48 bytes. data_offset is the byte offset of this
-# entry's payload within the inflated data block.
+# data_offset(40) mode(48)  => 56 bytes. data_offset is the byte offset of this
+# entry's payload within the inflated data block. mode is the permission bits,
+# or -1 when the package records none (v1).
 fn apkg_afe_path(e) { return load64(e); }
 fn apkg_afe_sha256(e) { return load64(e + 8); }
 fn apkg_afe_size(e) { return load64(e + 16); }
 fn apkg_afe_file_type(e) { return load64(e + 24); }
 fn apkg_afe_symlink_target(e) { return load64(e + 32); }
 fn apkg_afe_data_offset(e) { return load64(e + 40); }
+fn apkg_afe_mode(e) { return load64(e + 48); }
 
-fn apkg_afe_new(path, sha_hex, size, ftype, target, data_offset) {
-    var e = alloc(48);
+fn apkg_afe_new(path, sha_hex, size, ftype, target, data_offset, mode) {
+    var e = alloc(56);
     store64(e, path);
     store64(e + 8, sha_hex);
     store64(e + 16, size);
     store64(e + 24, ftype);
     store64(e + 32, target);
     store64(e + 40, data_offset);
+    store64(e + 48, mode);
     return e;
+}
+
+# 1 if installing `e` creates a setuid or setgid program.
+fn apkg_afe_is_setid(e) {
+    if (apkg_afe_has_payload(e) == 0) { return 0; }
+    if (apkg_afe_mode(e) < 0) { return 0; }
+    if ((apkg_afe_mode(e) & APKG_MODE_SETID) != 0) { return 1; }
+    return 0;
 }
 
 fn apkg_afe_has_payload(e) {
@@ -98,6 +150,7 @@ fn apkg_afe_has_payload(e) {
 # --- package model ----------------------------------------------------
 # manifest(0) sig_hex(8) entries(16) data_hash(24) data(32) data_len(40)
 # pubkey(48) — hex of the signer's embedded Ed25519 pubkey ("" if unsigned)
+# format(56) — the `.ark` version read  => 64 bytes
 fn apkg_manifest(p) { return load64(p); }
 fn apkg_sig_hex(p) { return load64(p + 8); }
 fn apkg_entries(p) { return load64(p + 16); }
@@ -105,9 +158,10 @@ fn apkg_data_hash(p) { return load64(p + 24); }
 fn apkg_data(p) { return load64(p + 32); }
 fn apkg_data_len(p) { return load64(p + 40); }
 fn apkg_pubkey(p) { return load64(p + 48); }
+fn apkg_format(p) { return load64(p + 56); }
 
-fn apkg_new(manifest, sig_hex, entries, data_hash, data, data_len, pubkey) {
-    var p = alloc(56);
+fn apkg_new(manifest, sig_hex, entries, data_hash, data, data_len, pubkey, format) {
+    var p = alloc(64);
     store64(p, manifest);
     store64(p + 8, sig_hex);
     store64(p + 16, entries);
@@ -115,6 +169,7 @@ fn apkg_new(manifest, sig_hex, entries, data_hash, data, data_len, pubkey) {
     store64(p + 32, data);
     store64(p + 40, data_len);
     store64(p + 48, pubkey);
+    store64(p + 56, format);
     return p;
 }
 
@@ -223,6 +278,28 @@ fn apkg_man_from_pairs(pairs) {
 }
 
 # --- reader -----------------------------------------------------------
+
+# The format version of the `.ark` at `path_cstr`, unverified, or 0 when it is
+# not one. Only for telling the user that a package is too new for this ark.
+fn ark_pkg_file_format(path_cstr) {
+    var h[16];
+    if (file_read_all(path_cstr, &h, 16) < ARK_HEADER_LEN) { return 0; }
+    if (apkg_u32(&h, 0) != 0x4B524189) { return 0; }     # 0x89 'A' 'R' 'K'
+    return apkg_u16(&h, 4);
+}
+
+# 1 if a v2 header holds only what this reader knows. A later writer can then use
+# a spare bit without being misread. v1 readers never checked, so a v1 package is
+# not held to it.
+fn apkg_v2_header_ok(buf) {
+    var known = ARK_FLAG_SIGNED | ARK_FLAG_COMPRESSED;
+    if ((apkg_u16(buf, 6) | known) != known) { return 0; }
+    if (apkg_u8(buf, 8) != ARK_ALGO_DEFLATE) { return 0; }
+    if (apkg_u8(buf, 10) != ARK_ALGO_SHA256) { return 0; }
+    if (apkg_u32(buf, 12) != 0) { return 0; }
+    return 1;
+}
+
 # Read + fully verify a `.ark` file. Returns an ark package handle on
 # success, or 0 if the file is malformed, the version is unknown, the
 # root hash mismatches, the signature fails, or any per-file content
@@ -238,7 +315,10 @@ fn ark_pkg_read(path_cstr, max_len) {
     if (apkg_u8(buf, 1) != 65) { return 0; }
     if (apkg_u8(buf, 2) != 82) { return 0; }
     if (apkg_u8(buf, 3) != 75) { return 0; }
-    if (apkg_u16(buf, 4) != ARK_FORMAT_VERSION) { return 0; }
+    var ver = apkg_u16(buf, 4);
+    if (ver == ARK_FORMAT_VERSION) {
+        if (apkg_v2_header_ok(buf) == 0) { return 0; }
+    } elif (ver != ARK_FORMAT_V1) { return 0; }
     var flags = apkg_u16(buf, 6);
     var signed = flags & ARK_FLAG_SIGNED;
     var compressed = flags & ARK_FLAG_COMPRESSED;
@@ -295,6 +375,14 @@ fn ark_pkg_read(path_cstr, max_len) {
         if (off + 6 > r) { return 0; }
         var ft = apkg_u8(buf, off); off = off + 1;
         var eflags = apkg_u8(buf, off); off = off + 1;
+        var mode = 0 - 1;
+        if (ver == ARK_FORMAT_VERSION) {
+            if (off + 6 > r) { return 0; }       # mode + path_len
+            mode = apkg_u16(buf, off); off = off + 2;
+            if (ft > ARK_FT_CONFIG) { return 0; }
+            if ((eflags | 3) != 3) { return 0; }
+            if (apkg_mode_ok(ft, mode) == 0) { return 0; }
+        }
         var plen = apkg_u32(buf, off); off = off + 4;
         if (off + plen > r) { return 0; }
         var path = alloc(plen + 1);
@@ -321,7 +409,7 @@ fn ark_pkg_read(path_cstr, max_len) {
         }
         if (off + 8 > r) { return 0; }
         var doff = apkg_u64(buf, off); off = off + 8;
-        vec_push(entries, apkg_afe_new(path, sha_hex, size, ft, target, doff));
+        vec_push(entries, apkg_afe_new(path, sha_hex, size, ft, target, doff, mode));
         i = i + 1;
     }
 
@@ -385,7 +473,7 @@ fn ark_pkg_read(path_cstr, max_len) {
         fl_free(c3);
         data_hash = hex_encode(dh, 32);
     }
-    return apkg_new(manifest, sig_hex, entries, data_hash, data, u_len, pubkey_hex);
+    return apkg_new(manifest, sig_hex, entries, data_hash, data, u_len, pubkey_hex, ver);
 }
 
 # --- trust anchor -----------------------------------------------------
@@ -507,6 +595,17 @@ fn apkg_join(root, path) {
     return buf;
 }
 
+# mkdir `path` with `mode`. When `made` is not 0 it is a map that gains `path` if
+# this call created the directory. What was there before has to be asked first:
+# agnos's mkdir returns 0 for a directory that already exists.
+fn apkg_mkdir_one(path, mode, made) {
+    if (made == 0) { return ark_mkdir(path, mode); }
+    if (ark_path_exists(path) == 1) { return 0; }
+    var r = ark_mkdir(path, mode);
+    if (r == 0) { map_set(made, apkg_join("", path), 1); }
+    return r;
+}
+
 # mkdir -p: create every path component of `path` (including itself).
 # Returns 0 when the leaf directory exists at the end (created or pre-existing),
 # -1 when it genuinely could not be created (unwritable root / ENOTDIR). An
@@ -515,7 +614,11 @@ fn apkg_join(root, path) {
 # mkdir is confirmed against the directory actually existing rather than trusted
 # blindly — otherwise a fully-failed install would still report success (the M3
 # `ark_mkdir` ABI bug: every mkdir failed yet install reported OK).
-fn apkg_mkdir_p(path) {
+fn apkg_mkdir_p(path) { return apkg_mkdir_p_as(path, APKG_MODE_DIR, 0); }
+
+# apkg_mkdir_p, with `mode` for the leaf (its parents are 0755) and `made` as in
+# apkg_mkdir_one. The umask still applies.
+fn apkg_mkdir_p_as(path, mode, made) {
     var n = strlen(path);
     if (n == 0) { return 0; }
     var buf = alloc(n + 1);
@@ -525,22 +628,27 @@ fn apkg_mkdir_p(path) {
     while (i < n) {
         if (load8(buf + i) == 47) {
             store8(buf + i, 0);
-            ark_mkdir(buf, 493);          # best-effort ancestor (may already exist)
+            apkg_mkdir_one(buf, APKG_MODE_DIR, made);  # best-effort ancestor (may already exist)
             store8(buf + i, 47);
         }
         i = i + 1;
     }
-    var r = ark_mkdir(buf, 493);
-    if (r == 0) { return 0; }             # created (or agnos idempotent-existing)
+    var r = apkg_mkdir_one(buf, mode, made);
+    if (r == 0) {
+        if (made == 0) { return 0; }      # created (or agnos idempotent-existing)
+    }
     if (is_dir(str_from(buf)) == 1) { return 0; }   # Linux -EEXIST: dir is there
-    return 0 - 1;                         # genuine failure: leaf absent
+    return 0 - 1;                         # genuine failure: leaf absent, or not a directory
 }
 
 # mkdir -p for the parent directory of a file path (everything up to the
 # last '/'). No-op (success) if the path has no directory component. Returns
 # 0 on success, -1 if the parent tree could not be created (propagated from
 # apkg_mkdir_p so the caller can abort instead of writing into a missing dir).
-fn apkg_mkdir_parents(path) {
+fn apkg_mkdir_parents(path) { return apkg_mkdir_parents_as(path, 0); }
+
+# apkg_mkdir_parents, with `made` as in apkg_mkdir_one.
+fn apkg_mkdir_parents_as(path, made) {
     var n = strlen(path);
     var last = 0 - 1;
     var i = 0;
@@ -552,7 +660,7 @@ fn apkg_mkdir_parents(path) {
     var buf = alloc(last + 1);
     memcpy(buf, path, last);
     store8(buf + last, 0);
-    return apkg_mkdir_p(buf);
+    return apkg_mkdir_p_as(buf, APKG_MODE_DIR, made);
 }
 
 # Zip-slip / path-traversal guard (CWE-22). A `.ark` entry path is
@@ -591,6 +699,116 @@ fn apkg_install_err(prefix, pathc) {
     return str_builder_build(sb);
 }
 
+# The setuid and setgid entries of a package, in index order.
+fn apkg_setid_entries(entries) {
+    var out = vec_new();
+    var i = 0;
+    while (i < vec_len(entries)) {
+        if (apkg_afe_is_setid(vec_get(entries, i)) == 1) { vec_push(out, vec_get(entries, i)); }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Append "/usr/bin/shakti (4755), ..." for every entry. Never shortened: each of
+# these is a program that runs with its owner's privilege.
+fn apkg_add_setid_list(sb, setid) {
+    var i = 0;
+    while (i < vec_len(setid)) {
+        if (i > 0) { str_builder_add_cstr(sb, ", "); }
+        str_builder_add_cstr(sb, apkg_afe_path(vec_get(setid, i)));
+        str_builder_add_cstr(sb, " (");
+        apkg_add_mode(sb, apkg_afe_mode(vec_get(setid, i)));
+        str_builder_add_cstr(sb, ")");
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Why this package may not install its setuid/setgid programs, as a Str, or 0 when
+# it has none or they are allowed (ADR 0004): the signer is in the trust set, or
+# the administrator passed --allow-setuid.
+fn apkg_setid_refusal(p, config) {
+    var setid = apkg_setid_entries(apkg_entries(p));
+    if (vec_len(setid) == 0) { return 0; }
+    if (acfg_allow_setuid(config) == 1) { return 0; }
+    if (ark_pkg_signer_trusted(p, ark_trust_load(str_data(acfg_trust_keys(config)))) == 1) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: refusing install — ");
+    str_builder_add_cstr(sb, apkg_man_name(apkg_manifest(p)));
+    str_builder_add_cstr(sb, " has setuid/setgid files and no trusted signature: ");
+    apkg_add_setid_list(sb, setid);
+    str_builder_add_cstr(sb, ". Add its signer's key to ");
+    str_builder_add(sb, acfg_trust_keys(config));
+    str_builder_add_cstr(sb, ", or pass --allow-setuid");
+    return str_builder_build(sb);
+}
+
+# "/path (is 0755, the package says 0700)"
+fn apkg_mode_diff(pathc, is, want) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, pathc);
+    str_builder_add_cstr(sb, " (is ");
+    apkg_add_mode(sb, is);
+    str_builder_add_cstr(sb, ", the package says ");
+    apkg_add_mode(sb, want);
+    str_builder_add_cstr(sb, ")");
+    return str_builder_build(sb);
+}
+
+# Add "<name>: <what><first five of items>, and N more" to `notes`, if there are any.
+fn apkg_note_list(notes, name, what, items) {
+    var n = vec_len(items);
+    if (n == 0) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add(sb, name);
+    str_builder_add_cstr(sb, what);
+    var i = 0;
+    while (i < n && i < 5) {
+        if (i > 0) { str_builder_add_cstr(sb, ", "); }
+        str_builder_add(sb, vec_get(items, i));
+        i = i + 1;
+    }
+    if (n > 5) {
+        str_builder_add_cstr(sb, ", and ");
+        str_builder_add_int(sb, n - 5);
+        str_builder_add_cstr(sb, " more");
+    }
+    vec_push(notes, str_builder_build(sb));
+    return 0;
+}
+
+# Set the directories' modes, once everything inside them is in place. Only a
+# directory this install created (`made`) is changed: an existing one may be
+# shared, or set that way by the administrator. The index is sorted by path, so
+# going backwards does a directory before its parent. Directories left with another
+# mode than the package's go into `kept` (existing) or `unset` (could not be set).
+fn apkg_apply_dir_modes(entries, root, made, kept, unset) {
+    var i = vec_len(entries) - 1;
+    while (i >= 0) {
+        var e = vec_get(entries, i);
+        if (apkg_afe_file_type(e) == ARK_FT_DIRECTORY) {
+            var want = apkg_afe_mode(e);
+            if (want >= 0) {
+                var full = apkg_join(root, apkg_afe_path(e));
+                var is = ark_path_mode(full);
+                if (is != want) {
+                    if (map_get(made, full) > 0) {
+                        # agnos has no chmod and answers 0, so the mode is read back.
+                        sys_chmod(full, want);
+                        is = ark_path_mode(full);
+                        if (is != want) { vec_push(unset, apkg_mode_diff(apkg_afe_path(e), is, want)); }
+                    } else {
+                        vec_push(kept, apkg_mode_diff(apkg_afe_path(e), is, want));
+                    }
+                }
+            }
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
 # Roll back a partial install: unlink every file/symlink already laid down.
 # `files` tracks the root-relative regular-file + symlink paths pushed so far;
 # this is the same vec the upgrade-replace path unlinks. Created directories are
@@ -600,38 +818,120 @@ fn apkg_install_err(prefix, pathc) {
 fn ark_install_rollback(files, install_root_cstr) {
     var ri = 0;
     while (ri < vec_len(files)) {
-        ark_unlink(apkg_join(install_root_cstr, str_data(vec_get(files, ri))));
+        ark_unlink_file(apkg_join(install_root_cstr, str_data(vec_get(files, ri))));
         ri = ri + 1;
     }
     return 0;
 }
 
-# Read + verify a `.ark`, lay its files down under `install_root_cstr`
-# (use "" for the real root), and register the package in the manager's
-# PackageDb with per-file hashes + signature. Records an install
-# transaction. Returns an ArkResult (success/0 on read/verify failure).
-# Read + verify + trust-gate + materialize + register a `.ark`. When
-# record_txn==1 it also records a standalone install transaction (the
-# `ark install ./pkg.ark` path); when 0 the caller owns the transaction (the
-# executor records the op in its plan-wide txn — M1), so there is no nested
-# transaction. install_root_cstr "" = real root.
-fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_txn, source) {
+# What a package that ark chose, rather than one the user named as a file, has to be:
+# need_trusted(0) name(8) version(16)  => 24 bytes. name and version are Strs.
+fn ark_want_new(need_trusted, name, version) {
+    var w = alloc(24);
+    store64(w, need_trusted);
+    store64(w + 8, name);
+    store64(w + 16, version);
+    return w;
+}
+fn ark_want_trusted(w) { return load64(w); }
+fn ark_want_name(w) { return load64(w + 8); }
+fn ark_want_version(w) { return load64(w + 16); }
+
+# Why `p` is not the package `want` describes, as a Str, or 0 when it is (ADR 0005).
+# Both fields are compared whole: takumi names a .ark after them, so a package that
+# was cached under its own name always matches. Every package needs the two.
+fn apkg_identity_refusal(p, want) {
+    var name = apkg_man_name(apkg_manifest(p));
+    var version = apkg_man_version(apkg_manifest(p));
+    var named = 0;
+    if (name != 0 && version != 0) {
+        if (strlen(name) > 0 && strlen(version) > 0) { named = 1; }
+    }
+    if (named == 0) { return str_from("ark: refusing install — the package does not say its name and version"); }
+    if (want == 0) { return 0; }
+    if (str_eq_cstr(ark_want_name(want), name) == 1) {
+        if (str_eq_cstr(ark_want_version(want), version) == 1) { return 0; }
+    }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: refusing install — asked for ");
+    str_builder_add(sb, ark_want_name(want));
+    str_builder_add_cstr(sb, " ");
+    str_builder_add(sb, ark_want_version(want));
+    str_builder_add_cstr(sb, ", but the package is ");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, " ");
+    str_builder_add_cstr(sb, version);
+    return str_builder_build(sb);
+}
+
+# Why the signer of `p` is not good enough, as a Str, or 0 when it is (ADR 0005).
+# `need_trusted` is set for a package from the marketplace, which must be signed by
+# a trusted key whatever the policy; require_signed asks the same of every other.
+fn apkg_signer_refusal(p, config, need_trusted) {
+    if (need_trusted == 0 && acfg_require_signed(config) == 0) { return 0; }
+    if (ark_pkg_signer_trusted(p, ark_trust_load(str_data(acfg_trust_keys(config)))) == 1) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: refusing install — package signer not trusted (");
+    if (need_trusted == 1) { str_builder_add_cstr(sb, "marketplace package"); }
+    else { str_builder_add_cstr(sb, "require_signed"); }
+    if (strlen(apkg_pubkey(p)) == 0) {
+        str_builder_add_cstr(sb, "): it is not signed");
+    } else {
+        str_builder_add_cstr(sb, "): its key is not in ");
+        str_builder_add(sb, acfg_trust_keys(config));
+    }
+    return str_builder_build(sb);
+}
+
+# Read + verify a `.ark` and apply every rule about who signed it and what it is.
+# `want` (ark_want_new) is the package ark is looking for, or 0 for a file the user
+# named, which may be anything. Returns the package, or 0 with the reason (a Str) at
+# `*why`. Changes nothing on disk.
+fn ark_pkg_open(config, ark_path_cstr, max_len, want, why) {
     var p = ark_pkg_read(ark_path_cstr, max_len);
     if (p == 0) {
-        return ark_result_new(0, str_from("ark: package read or verification failed"),
-          vec_new(), SOURCE_MARKETPLACE);
-    }
-    # Trust gate: when policy requires it, the signer must be in the trust set
-    # (anchors the signature to a known publisher) — else refuse, fail closed.
-    var tcfg = amgr_config(mgr);
-    if (acfg_require_signed(tcfg) == 1) {
-        var store = ark_trust_load(str_data(acfg_trust_keys(tcfg)));
-        if (ark_pkg_signer_trusted(p, store) == 0) {
-            return ark_result_new(0,
-              str_from("ark: refusing install — package signer not trusted (require_signed)"),
-              vec_new(), SOURCE_MARKETPLACE);
+        var pv = ark_pkg_file_format(ark_path_cstr);
+        if (pv > ARK_FORMAT_VERSION) {
+            var vsb = str_builder_new();
+            str_builder_add_cstr(vsb, "ark: package is in .ark format ");
+            str_builder_add_int(vsb, pv);
+            str_builder_add_cstr(vsb, ", and this ark reads up to ");
+            str_builder_add_int(vsb, ARK_FORMAT_VERSION);
+            str_builder_add_cstr(vsb, ": it needs a newer ark");
+            store64(why, str_builder_build(vsb));
+            return 0;
         }
+        store64(why, str_from("ark: package read or verification failed"));
+        return 0;
     }
+    # Trust gate, identity, then the setuid gate (ADR 0004), which --allow-setuid
+    # can open.
+    var need_trusted = 0;
+    if (want != 0) { need_trusted = ark_want_trusted(want); }
+    var no = apkg_signer_refusal(p, config, need_trusted);
+    if (no == 0) { no = apkg_identity_refusal(p, want); }
+    if (no == 0) { no = apkg_setid_refusal(p, config); }
+    if (no != 0) { store64(why, no); return 0; }
+    return p;
+}
+
+# ark_pkg_open the `.ark` at `ark_path_cstr`, then install it: see
+# ark_pkg_install_opened for `record_txn` and `install_root_cstr`, and
+# ark_pkg_open for `want`.
+fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_txn, source, want) {
+    var why = alloc(8);
+    var p = ark_pkg_open(amgr_config(mgr), ark_path_cstr, max_len, want, why);
+    if (p == 0) { return ark_result_new(0, load64(why), vec_new(), source); }
+    return ark_pkg_install_opened(mgr, p, install_root_cstr, record_txn, source);
+}
+
+# Lay the files of `p`, which ark_pkg_open returned, down under `install_root_cstr`
+# ("" = real root), and register it in the manager's PackageDb with per-file hashes
+# + signature. When record_txn==1 it also records a standalone install transaction
+# (the `ark install ./pkg.ark` path); when 0 the caller owns the transaction (the
+# executor records the op in its plan-wide txn — M1), so there is no nested
+# transaction. Returns an ArkResult.
+fn ark_pkg_install_opened(mgr, p, install_root_cstr, record_txn, source) {
     var m = apkg_manifest(p);
     var name = str_from(apkg_man_name(m));
     var version = str_from(apkg_man_version(m));
@@ -670,7 +970,7 @@ fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_
         var pvf = pdbe_files(prev);
         var pvi = 0;
         while (pvi < vec_len(pvf)) {
-            ark_unlink(apkg_join(install_root_cstr, str_data(vec_get(pvf, pvi))));
+            ark_unlink_file(apkg_join(install_root_cstr, str_data(vec_get(pvf, pvi))));
             pvi = pvi + 1;
         }
     }
@@ -681,27 +981,39 @@ fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_
     # writes run, no archive symlink exists yet, so every parent is a real dir.
     var i = 0;
     var nfiles = 0;
+    var made = map_new();      # full path of every directory this install creates
+    var unset = vec_new();     # paths whose mode could not be set, for a note
+    var got = alloc(8);
     while (i < vec_len(entries)) {
         var e = vec_get(entries, i);
         var ft = apkg_afe_file_type(e);
         if (ft != ARK_FT_SYMLINK) {
             var pathc = apkg_afe_path(e);
             var full = apkg_join(install_root_cstr, pathc);
+            var mode = apkg_afe_mode(e);
             if (ft == ARK_FT_DIRECTORY) {
-                if (apkg_mkdir_p(full) != 0) {
+                # Never wider than the package asks, but open to ark until it is
+                # filled. apkg_apply_dir_modes sets the final mode.
+                var dmode = APKG_MODE_DIR;
+                if (mode >= 0) { dmode = (mode & 0x1FF) | 0x1C0; }
+                if (apkg_mkdir_p_as(full, dmode, made) != 0) {
                     ark_install_rollback(files, install_root_cstr);
                     return ark_result_new(0,
                       apkg_install_err("ark: install failed — cannot create directory ", pathc),
                       vec_new(), source);
                 }
             } else {
-                if (apkg_mkdir_parents(full) != 0) {
+                if (apkg_mkdir_parents_as(full, made) != 0) {
                     ark_install_rollback(files, install_root_cstr);
                     return ark_result_new(0,
                       apkg_install_err("ark: install failed — cannot create parent directory for ", pathc),
                       vec_new(), source);
                 }
-                var wn = file_write_all(full, data + apkg_afe_data_offset(e), apkg_afe_size(e));
+                # Always a new file, never the old one rewritten: root's write leaves
+                # an existing setuid bit on, so the package's bytes would inherit it
+                # (ADR 0004). This also replaces a symlink instead of writing through.
+                ark_unlink_file(full);
+                var wn = ark_create_file(full, data + apkg_afe_data_offset(e), apkg_afe_size(e), mode, got);
                 # A short/negative write means the file did not land in full (open
                 # failed → negative fd, or a partial write). Drop any truncated
                 # remnant, roll back what was written, and fail loud.
@@ -714,6 +1026,18 @@ fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_
                 }
                 var pstr = str_from(pathc);
                 vec_push(files, pstr);
+                if (mode >= 0) {
+                    if (load64(got) != mode) {
+                        var diff = apkg_mode_diff(pathc, load64(got), mode);
+                        if (apkg_afe_is_setid(e) == 1) {
+                            ark_install_rollback(files, install_root_cstr);
+                            return ark_result_new(0,
+                              apkg_install_err("ark: install failed — cannot set the mode of ", str_data(diff)),
+                              vec_new(), source);
+                        }
+                        vec_push(unset, diff);
+                    }
+                }
                 var hh = apkg_afe_sha256(e);
                 if (hh != 0) {
                     if (strlen(hh) == 64) { pdbe_set_file_hash(entry, pstr, str_from(hh)); }
@@ -750,6 +1074,8 @@ fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_
         }
         i = i + 1;
     }
+    var kept = vec_new();
+    apkg_apply_dir_modes(entries, install_root_cstr, made, kept, unset);
 
     pdbe_set_size(entry, apkg_man_size_installed(m));
     var sig = apkg_sig_hex(p);
@@ -781,14 +1107,34 @@ fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_
     str_builder_add_cstr(sb, " files)");
     var affected = vec_new();
     vec_push(affected, name);
-    return ark_result_new(1, str_builder_build(sb), affected, source);
+    var res = ark_result_new(1, str_builder_build(sb), affected, source);
+    var notes = ares_notes(res);
+    var setid = apkg_setid_entries(entries);
+    if (vec_len(setid) > 0) {
+        var ssb = str_builder_new();
+        str_builder_add(ssb, name);
+        str_builder_add_cstr(ssb, ": setuid/setgid files installed: ");
+        apkg_add_setid_list(ssb, setid);
+        vec_push(notes, str_builder_build(ssb));
+    }
+    if (apkg_format(p) == ARK_FORMAT_V1 && nfiles > 0) {
+        var osb = str_builder_new();
+        str_builder_add(osb, name);
+        str_builder_add_cstr(osb, ": an old package (.ark format 1) with no file modes: its files are 0644,");
+        str_builder_add_cstr(osb, " so its programs cannot run. Rebuild it with takumi");
+        vec_push(notes, str_builder_build(osb));
+    }
+    apkg_note_list(notes, name, ": could not set the mode of ", unset);
+    apkg_note_list(notes, name, ": kept the mode of existing directories: ", kept);
+    return res;
 }
 
 # Public install: read+verify+materialize+register AND record its own
-# transaction (the standalone `ark install ./pkg.ark` / marketplace path).
-# A standalone local/marketplace `.ark` registers as SOURCE_MARKETPLACE.
+# transaction (the standalone `ark install ./pkg.ark` path). It registers as
+# SOURCE_MARKETPLACE, but the user named the file, so its signer is checked only
+# if require_signed is on.
 fn ark_pkg_install(mgr, ark_path_cstr, install_root_cstr, max_len) {
-    return ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, 1, SOURCE_MARKETPLACE);
+    return ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, 1, SOURCE_MARKETPLACE, 0);
 }
 
 # Native remove: unregister a package from the PackageDb store and unlink its
@@ -813,7 +1159,7 @@ fn ark_pkg_remove_inner(mgr, name_str, install_root_cstr, record_txn) {
     var i = 0;
     while (i < vec_len(files)) {
         var full = apkg_join(install_root_cstr, str_data(vec_get(files, i)));
-        ark_unlink(full);
+        ark_unlink_file(full);
         i = i + 1;
     }
     pkg_db_unregister(db, name_str);

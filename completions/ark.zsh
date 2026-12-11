@@ -32,6 +32,7 @@ _ark() {
                     _arguments \
                         '(-f --force)'{-f,--force}'[Force reinstall]' \
                         '(-g --group)'{-g,--group}'[Install group]:group:(desktop ai ml shell edge iot)' \
+                        '--allow-setuid[Allow setuid files without a trusted signature]' \
                         '*:package:'
                     ;;
                 remove)

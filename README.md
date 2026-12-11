@@ -19,6 +19,7 @@ ark install <package> --apply      # execute (prompts to confirm)
 ark install <package> --dry-run    # show the exact commands it would run
 ark install --group <group>        # a package group (e.g., desktop → agnos-desktop)
 ark install ./pkg.ark [--root DIR] # install a local .ark (verify → materialize)
+ark install ./pkg.ark --allow-setuid  # accept setuid/setgid files from an untrusted signer (ADR 0004)
 ark install name[@ver] --marketplace <url>  # marketplace install (omit @ver to resolve "latest")
 ark install <package> --system-backend native   # apt | apt-agnos | native (ADR 0002)
 
@@ -62,6 +63,7 @@ Syscall-divergent paths route through `src/portable.cyr` (ADR 0003).
 - **Plan-first execution**: `install`/`remove` produce an inspectable plan and run nothing without `--apply`; privileged steps go through shakti.
 - **Source-aware**: Ark knows where packages come from — system, marketplace, or app bundle. Each source has its own install/remove/upgrade path.
 - **Transactional**: Every operation is wrapped in a transaction with begin/commit/rollback. Failed installs don't leave the system in a broken state.
+- **Modes come from the package**: a `.ark` (format 2) records every file's and directory's mode, and ark sets it. A setuid or setgid file installs only from a trusted signer, or with `--allow-setuid`, and ark always names it ([ADR 0004](docs/adr/0004-file-modes-and-setuid.md)).
 - **Integrity checking**: `PackageDb` tracks installed files with SHA-256 hashes. Detects corruption, tampering, and missing files.
 
 ## Package Sources

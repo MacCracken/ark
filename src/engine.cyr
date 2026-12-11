@@ -301,6 +301,7 @@ fn ark_install_dir(mgr, dir_str, root_str) {
     var installed = 0;
     var failed = 0;
     var last_err = str_from("");
+    var notes = vec_new();
     var i = 0;
     while (i < vec_len(entries)) {
         var name = vec_get(entries, i);
@@ -313,6 +314,9 @@ fn ark_install_dir(mgr, dir_str, root_str) {
             str_builder_add_cstr(sb, "/");
             str_builder_add(sb, name);
             var r = ark_install_local(mgr, str_builder_build(sb), root_str);
+            var rn = ares_notes(r);
+            var k = 0;
+            while (k < vec_len(rn)) { vec_push(notes, vec_get(rn, k)); k = k + 1; }
             if (ares_success(r) == 1) { installed = installed + 1; }
             else { failed = failed + 1; last_err = ares_message(r); }
         }
@@ -333,14 +337,14 @@ fn ark_install_dir(mgr, dir_str, root_str) {
         str_builder_add_cstr(sbf, " failed (last: ");
         str_builder_add(sbf, last_err);
         str_builder_add_cstr(sbf, ")");
-        return ark_result_new(0, str_builder_build(sbf), vec_new(), SOURCE_UNKNOWN);
+        return ark_result_add_notes(ark_result_new(0, str_builder_build(sbf), vec_new(), SOURCE_UNKNOWN), notes);
     }
     var sbok = str_builder_new();
     str_builder_add_cstr(sbok, "Installed ");
     str_builder_add_int(sbok, installed);
     str_builder_add_cstr(sbok, " package(s) from ");
     str_builder_add(sbok, dir_str);
-    return ark_result_new(1, str_builder_build(sbok), vec_new(), SOURCE_UNKNOWN);
+    return ark_result_add_notes(ark_result_new(1, str_builder_build(sbok), vec_new(), SOURCE_UNKNOWN), notes);
 }
 
 # Wire a command's --root into config.native_root so the name/group install
@@ -1109,6 +1113,10 @@ fn ark_verify(mgr, package) {
             }
             if (it == ISSUE_CHECKSUM_MISMATCH) {
                 str_builder_add_cstr(sb, "checksum mismatch: ");
+                str_builder_add(sb, iissue_detail(issue));
+            }
+            if (it == ISSUE_UNREADABLE) {
+                str_builder_add_cstr(sb, "not checked, no permission to read: ");
                 str_builder_add(sb, iissue_detail(issue));
             }
             ark_output_add(output, output_line_warning(str_builder_build(sb)));

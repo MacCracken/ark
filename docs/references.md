@@ -25,6 +25,8 @@ Decisions and their rationale are recorded as ADRs:
 - [ADR 0001 — Execution backend via shakti](adr/0001-shakti-execution-backend.md)
 - [ADR 0002 — Package source model (pluggable system backend)](adr/0002-package-source-model.md)
 - [ADR 0003 — Syscall portability layer](adr/0003-syscall-portability-layer.md)
+- [ADR 0004 — File modes, and who may install a setuid program](adr/0004-file-modes-and-setuid.md)
+- [ADR 0005 — What may enter the package cache, and who must have signed it](adr/0005-package-cache-trust.md)
 
 ## No undocumented constants
 

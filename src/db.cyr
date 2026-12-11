@@ -538,6 +538,7 @@ fn pkg_db_total_size(db) {
 var ISSUE_NO_MANIFEST = 0;
 var ISSUE_MISSING_FILE = 1;
 var ISSUE_CHECKSUM_MISMATCH = 2;
+var ISSUE_UNREADABLE = 3;
 
 var IISSUE_SZ = 24;
 fn iissue_name(p) { return load64(p); }
@@ -595,8 +596,12 @@ fn pkg_db_check_integrity_full(db, pkg_filter) {
         while (j < vec_len(fls)) {
             var fpath = vec_get(fls, j);
             if (file_exists(str_data(fpath)) == 0) {
+                # A private file (0600, or under a 0700 directory) is there, but only
+                # its owner can check it.
+                var itype = ISSUE_MISSING_FILE;
+                if (ark_unreadable(str_data(fpath)) == 1) { itype = ISSUE_UNREADABLE; }
                 vec_push(issues, integrity_issue(
-                    pdbe_name(entry), ISSUE_MISSING_FILE, fpath));
+                    pdbe_name(entry), itype, fpath));
                 j = j + 1;
                 continue;
             }

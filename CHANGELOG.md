@@ -5,6 +5,113 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+**File modes**, so installed programs run, **and a marketplace package that ark refused can no longer be
+installed from the cache.** 570 → 732 passed / 0 failed. The 570 still pass; one test now sets up a trusted
+key first (below).
+
+### Added — files and directories get the mode the package records
+
+Every file from a `.ark` used to be 0644: no installed program could run, and shakti had no setuid bit.
+takumi's `.ark` format v2 records modes ([takumi ADR 0016](https://github.com/MacCracken/takumi/blob/main/docs/adr/0016-file-modes.md)),
+and ark now reads v2 and applies them.
+
+- **zugot's `shakti` and `sit`, built by takumi and installed into a scratch root:** `/usr/bin/shakti`
+  is 4755 and `/usr/bin/sit` is 0755.
+- **A directory gets its mode only if this install creates it.** An existing one keeps its own, and ark
+  warns if the two differ.
+- **ark reads every mode back.** If one did not take (FAT, for example), ark warns and names the path. If
+  it was a setuid or setgid file, the install fails and is rolled back.
+- **Old packages (v1) still install as they did**, 0644. ark now warns that their programs cannot run
+  until they are rebuilt.
+- A package in a newer format is refused with its format number, not as "verification failed".
+- **On agnos** (1.57.19, under QEMU): file modes work, setuid included, through `open`'s create mode.
+  Directories stay 0755, because agnos cannot set their mode, and ark warns.
+
+### Security — a setuid file needs a trusted signature, or `--allow-setuid`
+
+`require_signed` is off by default, so an unsigned local package installs. That must not extend to a
+program that runs as root for everyone. The rules are in
+[ADR 0004](docs/adr/0004-file-modes-and-setuid.md).
+
+- **A package with a setuid or setgid file is refused**, before anything changes, unless its signer is in
+  `/etc/agnos/ark/trusted_keys` or the command has the new **`--allow-setuid`** flag. The flag does not
+  loosen `--marketplace`, which still needs a trusted signer, and it is not a config key.
+- **ark always names the setuid files it installed**, on a `WARN:` line, for a single package, `--dir`
+  and a resolved plan.
+- **Each file is created new.** ark used to open an existing file and rewrite it. Linux lets root's write
+  keep a setuid bit, so an unsigned package that replaced `/usr/bin/shakti` could have had its contents run
+  as root. This also means that ark replaces a symlink at a file's path and no longer writes through it.
+- **A setuid file that ark removes or replaces is made 0600 first**, so a hard link to it cannot keep the old
+  program's privilege.
+- ⚠ **`ark install --dir` now fails if one of its packages has an unsigned setuid file.** agnova installs
+  the base system this way (roadmap).
+
+### Security — a refused marketplace package stayed in the cache and could still be installed
+
+`ark install <name> --marketplace <url>` requires a trusted signer. It refused a package without one, but
+left the file in the cache, and `ark install <name> --apply`, `ark upgrade --apply` or a rollback then
+installed it from there without checking who signed it. Reproduced with ark 1.5.2; the code dates from
+1.1.0. The rules are in [ADR 0005](docs/adr/0005-package-cache-trust.md).
+
+- **A marketplace or community package needs a trusted signer however it is installed**, whatever
+  `require_signed` says. `--allow-setuid` does not change that.
+- **A download gets its cache name only after it has been checked.** Until then it is a `.part` file that
+  nothing reads, so stopping ark half way leaves nothing to install.
+- **A cached package that `--marketplace` refuses is deleted.** A refused, damaged or cut-off download used
+  to count as a cache hit, so ark never fetched a good one.
+- A native-backend system step is unchanged: it follows `require_signed`. Base packages on agnos install
+  that way, and nothing signs them yet.
+- The refusal now says whether the package is unsigned or its key is not in the trust file.
+- ⚠ **Empty the cache once** (`/var/cache/agnos/ark/*.ark`) if ark 1.5.2 or earlier ever refused a package.
+  A marketplace step will not install a leftover, but a native system step of the same name and version
+  would.
+- ⚠ **A marketplace package that installed from the cache without a trusted key no longer does.** Put its
+  signer's key in `/etc/agnos/ark/trusted_keys`. The test for that path (`test_native_apply`) relied on the
+  gap, and now trusts the key first.
+
+### Security — a marketplace could answer with a different package
+
+A trusted signature says who made a package, not that it is the one you asked for, and ark never compared
+the two. Asked for `other@9.9.0`, a test marketplace sent a trusted-signed `myapp 2.1.0`, and ark 1.5.2
+installed it and reported success. A hostile mirror could swap packages, or serve an old version with a
+known hole.
+
+- **The package's own name and version must match the request exactly**, for `--marketplace` and for
+  anything read from the cache. Otherwise: `refusing install — asked for other 9.9.0, but the package is
+  myapp 2.1.0`.
+- A local file (`ark install ./pkg.ark`, `--dir`) is not compared.
+
+### Security — a marketplace's "latest" could be older than what is installed
+
+`ark install <name> --marketplace <url>` asks the marketplace for the latest version, and nothing signs the
+answer. A test marketplace took an installed 3.0.0 back to 2.1.0, and ark 1.5.2 reported success.
+
+- **ark refuses an older "latest"** and names both versions. `ark install <name>@<version> --marketplace
+  <url>` still goes back on purpose. `ark upgrade` was not affected.
+- It also refuses if it cannot read its package database, because it cannot compare.
+- ⚠ **Still open:** a marketplace can name an old version when the package is not installed yet, or never
+  mention a new one. That needs signed metadata (roadmap).
+
+### Fixed — a package with no name or version crashed ark
+
+A `.ark` whose manifest lacked either field ended ark with a segmentation fault, and one with an empty name
+installed as a package called "". Both are refused now.
+
+### Fixed — `ark verify` called a file "missing" when the user may not read it
+
+It now says `not checked, no permission to read`. Packages can now hold private files, so this would have
+become common.
+
+### Size and benchmarks
+
+- **Binary** (`CYRIUS_DCE=1`, x86_64 Linux): 1,875,224 → **1,888,472 B**. agnos: 3,875,096 → **3,888,352 B**.
+- **Warnings:** the same 3 as 1.5.2.
+- Installing a six-file package, 20 installs a run, median of 3 alternating runs: 17.56 → 17.65 ms each.
+- `cyrius bench tests/ark.bcyr`, median of 3 alternating runs: `config_default` 37,417 → 36,893 µs,
+  `db_integrity_20` 16,630 → 16,661 µs, `txn_begin_commit` 40,556 → 40,531 µs. All within the noise.
+
 ## [1.5.2] - 2026-12-10
 
 **`ark status` and the commands like it report what they read.** 570 passed / 0 failed (453

@@ -25,6 +25,8 @@ Ark is designed with security as a primary concern:
 
 - **Plan-based execution**: Ark generates `InstallPlan` instructions but does not execute them directly. Execution requires privilege escalation through `shakti`.
 - **SHA-256 integrity verification**: Every installed package is tracked with checksums. The `PackageDb` can detect tampering, corruption, and missing files.
+- **Setuid programs need a trusted signature**: a package with a setuid or setgid file is refused unless its signer is in `/etc/agnos/ark/trusted_keys` or the administrator passes `--allow-setuid`, and ark names every such file it installs. ark writes each file as a new one, so no package can inherit a setuid bit that was already there ([ADR 0004](docs/adr/0004-file-modes-and-setuid.md)).
+- **Marketplace packages need a trusted signature**, whether ark downloads them or finds them in its cache. A download is checked before it enters the cache, and a package must have the name and version that were asked for. A marketplace cannot call an older version "the latest" to replace a newer installed one ([ADR 0005](docs/adr/0005-package-cache-trust.md)).
 - **Transactional operations**: All package operations are wrapped in transactions with rollback capability, preventing partial installs from corrupting system state.
 - **Dependency resolution delegation**: Ark delegates all dependency resolution to `nous`, avoiding reimplementation bugs.
 - **Source verification**: Packages are tracked by source (system, marketplace, flutter) with source-specific trust policies.

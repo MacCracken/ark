@@ -119,9 +119,86 @@ fn ark_path_exists(pathc) {
     #endif
 }
 
-# 1 when `pathc` exists but cannot be opened. Loaders that treat "no file" as an
-# empty state use this to tell the two apart.
+# The permission bits (07777) of what `pathc` names, following a link, or -1 when
+# it cannot be asked.
+fn ark_path_mode(pathc) {
+    var st[256];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (sys_stat(pathc, strlen(pathc), &st) != 0) { return 0 - 1; }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (sys_stat(pathc, &st) != 0) { return 0 - 1; }
+    #endif
+    return load32(&st + STAT_MODE) & 0xFFF;
+}
+
+# Create a NEW file at `pathc` holding `len` bytes of `buf`, with permission bits
+# `mode` (07777), or with `mode` -1 the usual 0644 less the umask. Returns `len`,
+# or negative on failure; a name that already exists is a failure, a link included.
+# `*got` receives the mode the file ended up with. Compare it: a filesystem may
+# keep no modes, and Linux can drop setgid from an fchmod that reports success.
+#
+# Host: the file is private (0600) until its contents are in, and the mode is set
+# last, on the descriptor. A change of owner would have to come before that,
+# because chown clears setuid. agnos: there is no chmod, so the mode goes into
+# open#7 (AO_MODE, kernel 1.57.18; cyrius has no name for it yet). An older kernel
+# ignores it and creates 0644.
+fn ark_create_file(pathc, buf, len, mode, got) {
+    store64(got, 0 - 1);
+    #ifdef CYRIUS_TARGET_AGNOS
+    var ao = AO_WRONLY | AO_CREAT | AO_EXCL | AO_NOFOLLOW;
+    if (mode >= 0) { ao = ao | 0x4000 | (mode << 32); }
+    var fd = sys_open(pathc, strlen(pathc), ao);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var cmode = 0x1A4;
+    if (mode >= 0) { cmode = 0x180; }
+    var fd = file_open(pathc, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, cmode);
+    #endif
+    if (fd < 0) { return fd; }
+    var off = 0;
+    while (off < len) {
+        var w = file_write(fd, buf + off, len - off);
+        if (w <= 0) { break; }
+        off = off + w;
+    }
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (mode >= 0) { sys_fchmod(fd, mode); }
+    var st[256];
+    if (sys_fstat(fd, &st) == 0) { store64(got, load32(&st + STAT_MODE) & 0xFFF); }
+    #endif
+    file_close(fd);
+    #ifdef CYRIUS_TARGET_AGNOS
+    store64(got, ark_path_mode(pathc));
+    #endif
+    if (off != len) { return 0 - 1; }
+    return len;
+}
+
+# unlink an installed file. A setuid or setgid one is made 0600 first: a hard link
+# somebody made to it would otherwise keep the old program alive with its
+# privilege (dpkg does the same). agnos has no chmod, and one user.
+fn ark_unlink_file(pathc) {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[256];
+    if (sys_lstat(pathc, &st) == 0) {
+        var m = load32(&st + STAT_MODE);
+        if ((m & 0xF000) == 0x8000) {
+            if ((m & 0xC00) != 0) { sys_chmod(pathc, 0x180); }
+        }
+    }
+    #endif
+    return ark_unlink(pathc);
+}
+
+# 1 when `pathc` exists, or may exist, but cannot be opened: an unreadable file, or
+# one under a directory the caller may not search (EACCES, 13). Loaders that treat
+# "no file" as an empty state use this to tell the two apart.
 fn ark_unreadable(pathc) {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[256];
+    if (sys_stat(pathc, &st) == 0 - 13) { return 1; }
+    #endif
     if (ark_path_exists(pathc) == 0) { return 0; }
     if (file_exists(pathc) == 1) { return 0; }
     return 1;

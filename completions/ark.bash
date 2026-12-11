@@ -14,7 +14,7 @@ _ark() {
             COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
             return ;;
         install)
-            COMPREPLY=($(compgen -W "--force --group" -- "$cur"))
+            COMPREPLY=($(compgen -W "--force --group --allow-setuid" -- "$cur"))
             return ;;
         remove|uninstall)
             COMPREPLY=($(compgen -W "--purge" -- "$cur"))
@@ -34,7 +34,7 @@ _ark() {
     esac
 
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=($(compgen -W "--no-color --force --purge --source --group" -- "$cur"))
+        COMPREPLY=($(compgen -W "--no-color --force --purge --source --group --allow-setuid" -- "$cur"))
     fi
 }
 complete -F _ark ark

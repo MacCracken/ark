@@ -181,9 +181,33 @@ This section lists only what 6.6.5 itself changes.
     so `ark info` says "not found" for either.
   - `recipe_db_load` skips a recipe it cannot read without saying so (nous roadmap).
 
+### Found while adding file modes
+- [ ] **agnova needs a way to install shakti.** Its base install runs `ark install --dir` on packages
+  that nothing signs yet, and ark now refuses an unsigned setuid file. Either shakti is signed and the
+  installer image carries the key in `/etc/agnos/ark/trusted_keys`, or agnova passes `--allow-setuid`.
+- [ ] **`ark verify` does not check modes.** `packages.json` does not record them, so a program somebody
+  made setuid after the install passes.
+- [x] **A resolved plan installed an untrusted `.ark` from the cache.** Done
+  ([ADR 0005](../adr/0005-package-cache-trust.md)): a marketplace step needs a trusted signer, and a
+  download is checked before it gets its cache name.
+- [x] **ark did not check that a package is the one it asked for**, so a hostile mirror could swap
+  packages or serve an old version. Done (ADR 0005): the name and version must match the request.
+- [x] **A marketplace's "latest" could take an installed package back to an older version.** Done (ADR
+  0005): ark refuses unless the version is named.
+- [ ] **A marketplace can still hide a newer version**, or name an old one to somebody who does not have the
+  package yet. Nothing signs its `/latest` answer. Needs signed metadata, with a date or a counter, from
+  mela.
+- [ ] **ark does not compare a package's architecture with the machine's.** The manifest has `arch`, and only
+  the tests read it.
+- [ ] **Turn `require_signed` on for the native backend** once base packages are signed (ADR 0005).
+- [ ] **Directory modes on agnos.** Its `mkdir` takes no mode and there is no `chmod`, so a directory that
+  should be 0700 is 0755. ark warns. Needs a kernel call.
+- [ ] **cyrius has no name for agnos's `AO_MODE`** (open's create mode, kernel 1.57.18), so
+  `ark_create_file` spells out the bit.
+
 ### Quality-gate caveats (carried)
 - [ ] Coverage **metric** — `cyrius coverage` is non-actionable; coverage is
-  evidenced by the suite (570 tests + fuzz), not a percentage.
+  evidenced by the suite (732 tests + fuzz), not a percentage.
 - [ ] End-to-end harness — build `.ark` → install → verify with a stubbed shakti
   (install→verify is covered; build-via-takumi is CI/hardware).
 - [ ] Benchmark trend stability across releases (`cyrius bench tests/ark.bcyr`).

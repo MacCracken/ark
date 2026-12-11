@@ -1415,7 +1415,7 @@ fn test_marketplace() {
       str_from("myapp"), str_from("2.1.0"));
     assert(str_contains(cp, str_from("myapp-2_1_0.ark")), "cache path built (sanitized)");
 
-    # Marketplace forces require_signed, so provision a trust set with the
+    # The marketplace needs a trusted signer, so provision a trust set with the
     # fixture's signer key.
     var fp = ark_pkg_read("tests/fixtures/sample-signed.ark", 1048576);
     file_write_all("/tmp/ark-mkt-trust", apkg_pubkey(fp), strlen(apkg_pubkey(fp)));
@@ -1444,7 +1444,7 @@ fn test_marketplace() {
     assert(file_exists("/tmp/ark-mkt-root/usr/bin/app"), "marketplace install materialized file");
     assert(pkg_db_is_installed(amgr_db(mgr), str_from("myapp")), "registered in db");
 
-    # Untrusted signer: marketplace forces require_signed -> refused (fail closed).
+    # Untrusted signer -> refused (fail closed).
     var cfgu = ark_config_default();
     store64(cfgu + 48, str_from("/tmp/ark-mkt-cache"));
     store64(cfgu + 56, str_from("/tmp/ark-mkt-dbu.json"));
@@ -1489,6 +1489,10 @@ fn test_native_apply() {
     store64(cfg + 56, str_from("/tmp/ark-m1-db.json"));  # package_db_path
     store64(cfg + 64, str_from("/tmp/ark-m1-txn.log"));  # transaction_log_path
     acfg_set_native_root(cfg, str_from("/tmp/ark-m1-root"));
+    # A marketplace step needs a trusted signer (ADR 0005).
+    var fpk = apkg_pubkey(ark_pkg_read("tests/fixtures/sample-signed.ark", 1048576));
+    file_write_all("/tmp/ark-m1-trust", fpk, strlen(fpk));
+    acfg_set_trust_keys(cfg, str_from("/tmp/ark-m1-trust"));
     var mgr = ark_mgr_new(cfg);
 
     # Stage the signed fixture at the cache path the executor resolves to.
@@ -2108,6 +2112,581 @@ fn test_install_dir_batch() {
 }
 
 # =========================================================================
+# File modes (ADR 0004; takumi ADR 0016)
+#
+# tests/fixtures/modes/*.ark is one package that takumi built from a recipe staging
+# one of each mode, signed and unsigned. The sample-*.ark fixtures are the old v1.
+# =========================================================================
+
+fn fm_sh(cmd) {
+    var a = vec_new();
+    vec_push(a, str_from("/bin/sh")); vec_push(a, str_from("-c")); vec_push(a, str_from(cmd));
+    return exec_vec_str(a);
+}
+
+# A fresh scratch area, and a manager whose state and trust file live in it.
+fn fm_mgr() {
+    fm_sh("chmod -R u+rwx /tmp/ark-fm 2>/dev/null; rm -rf /tmp/ark-fm; mkdir -p /tmp/ark-fm/root");
+    var cfg = ark_config_default();
+    acfg_set_db_path(cfg, str_from("/tmp/ark-fm/state/packages.json"));
+    acfg_set_log_path(cfg, str_from("/tmp/ark-fm/state/transaction.log"));
+    acfg_set_trust_keys(cfg, str_from("/tmp/ark-fm/trusted_keys"));
+    return ark_mgr_new(cfg);
+}
+
+# Put the key that signed the fixture into the manager's trust file.
+fn fm_trust() {
+    var pk = apkg_pubkey(ark_pkg_read("tests/fixtures/modes/signed.ark", 1048576));
+    return file_write_all("/tmp/ark-fm/trusted_keys", pk, strlen(pk));
+}
+
+fn fm_install(mgr, path) { return ark_pkg_install(mgr, path, "/tmp/ark-fm/root", 1048576); }
+
+# The mode of `rel` in the scratch root.
+fn fm_mode(rel) { return ark_path_mode(apkg_join("/tmp/ark-fm/root", rel)); }
+
+# 1 if one of the result's notes contains `text`.
+fn fm_noted(res, text) {
+    var i = 0;
+    while (i < vec_len(ares_notes(res))) {
+        if (has(vec_get(ares_notes(res), i), text) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Entry mode by path, or -2 when the package has no such entry.
+fn fm_entry_mode(p, path) {
+    var es = apkg_entries(p);
+    var i = 0;
+    while (i < vec_len(es)) {
+        if (streq(apkg_afe_path(vec_get(es, i)), path) == 1) { return apkg_afe_mode(vec_get(es, i)); }
+        i = i + 1;
+    }
+    return 0 - 2;
+}
+
+# Offset of the mode field of the v2 index entry for `path`: 6 bytes before it.
+fn fm_mode_off(buf, n, path) {
+    var l = strlen(path);
+    var i = 16;
+    while (i + l <= n) {
+        if (apkg_u32(buf, i - 4) == l) {
+            if (memeq(buf + i, path, l) == 1) { return i - 6; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# Copy a fixture with the mode of `path` changed to `mode`, and the root hash redone
+# over `trailer` bytes from the end when `trailer` > 0.
+fn fm_forge(src, dst, path, mode, trailer) {
+    var buf = alloc(65536);
+    var n = file_read_all(src, buf, 65536);
+    var at = fm_mode_off(buf, n, path);
+    if (at < 0) { return 0 - 1; }
+    store8(buf + at, mode & 0xFF);
+    store8(buf + at + 1, mode >> 8);
+    if (trailer > 0) {
+        sha256_global_init();
+        var ctx = sha256_init();
+        sha256_update(ctx, buf, n - trailer);
+        sha256_finalize(ctx, buf + n - trailer);
+        fl_free(ctx);
+    }
+    if (file_write_all(dst, buf, n) == n) { return 0; }
+    return 0 - 1;
+}
+
+fn test_file_modes() {
+    test_group("file modes: reading a package");
+    var p = ark_pkg_read("tests/fixtures/modes/signed.ark", 1048576);
+    assert(p != 0, "v2 reads and verifies");
+    if (p == 0) { return 0; }
+    assert_eq(apkg_format(p), 2, "format 2");
+    assert_eq(fm_entry_mode(p, "/usr/bin/run"), 0x1ED, "0755");
+    assert_eq(fm_entry_mode(p, "/etc/modes.conf"), 0x1A4, "0644");
+    assert_eq(fm_entry_mode(p, "/usr/bin/suid"), 0x9ED, "4755");
+    assert_eq(fm_entry_mode(p, "/var/lib/modes"), 0x1E8, "directory 0750");
+    assert_eq(fm_entry_mode(p, "/usr/bin/alias"), 0, "symlink");
+    var v1 = ark_pkg_read("tests/fixtures/sample-signed.ark", 1048576);
+    assert(v1 != 0, "v1 still reads and verifies");
+    assert_eq(apkg_format(v1), 1, "format 1");
+    assert_eq(fm_entry_mode(v1, "/usr/bin/app"), 0 - 1, "with no mode recorded");
+
+    test_group("file modes: the rule takumi writes by");
+    assert_eq(apkg_mode_ok(ARK_FT_REGULAR, 0x9ED), 1, "file 4755");
+    assert_eq(apkg_mode_ok(ARK_FT_REGULAR, 0x9FD), 0, "file 4775: setuid and group-writable");
+    assert_eq(apkg_mode_ok(ARK_FT_CONFIG, 0x5EF), 0, "file 2757: setgid and world-writable");
+    assert_eq(apkg_mode_ok(ARK_FT_REGULAR, 0x3ED), 0, "file 1755: sticky");
+    assert_eq(apkg_mode_ok(ARK_FT_REGULAR, 0x1000), 0, "a bit above 07777");
+    assert_eq(apkg_mode_ok(ARK_FT_DIRECTORY, 0x3FF), 1, "directory 1777");
+    assert_eq(apkg_mode_ok(ARK_FT_DIRECTORY, 0x9ED), 0, "directory 4755");
+    assert_eq(apkg_mode_ok(ARK_FT_SYMLINK, 0x1FF), 0, "symlink 0777");
+
+    test_group("file modes: a tampered mode");
+    var mgr = fm_mgr();
+    var sg = "tests/fixtures/modes/signed.ark";
+    var us = "tests/fixtures/modes/unsigned.ark";
+    var x = "/tmp/ark-fm/x.ark";
+    assert_eq(fm_forge(sg, x, "/usr/bin/run", 0x9ED, 0), 0, "0755 -> 4755");
+    assert_eq(ark_pkg_read(x, 1048576), 0, "the root hash catches it");
+    fm_forge(sg, x, "/usr/bin/run", 0x9ED, 129);
+    assert_eq(ark_pkg_read(x, 1048576), 0, "with the root hash redone, the signature does");
+    fm_forge(us, x, "/usr/bin/run", 0x9FF, 33);
+    assert_eq(ark_pkg_read(x, 1048576), 0, "unsigned: a mode outside the rule is refused");
+    fm_forge(us, x, "/usr/bin/run", 0x9ED, 33);
+    fm_forge(x, x, "/usr/bin/suid", 0x1ED, 33);
+    assert(ark_pkg_read(x, 1048576) != 0, "unsigned with the root hash redone is readable");
+    var tr = fm_install(mgr, x);
+    assert_eq(ares_success(tr), 0, "but its new setuid file does not install");
+    assert(has(ares_message(tr), "/usr/bin/run (4755)"), "and is named");
+
+    test_group("setuid: who may install one");
+    var r = fm_install(mgr, us);
+    assert_eq(ares_success(r), 0, "unsigned -> refused");
+    assert(has(ares_message(r), "modes has setuid/setgid files and no trusted signature: /usr/bin/suid (4755)"), "names the file and its mode");
+    assert(has(ares_message(r), "/tmp/ark-fm/trusted_keys"), "and where a trusted key goes");
+    assert_eq(vec_len(dir_list(str_from("/tmp/ark-fm/root"))), 0, "nothing was written");
+    assert_eq(pkg_db_is_installed(amgr_db(mgr), str_from("modes")), 0, "or registered");
+    assert_eq(ares_success(fm_install(mgr, sg)), 0, "signed by a key nobody trusts -> refused");
+    assert_eq(vec_len(dir_list(str_from("/tmp/ark-fm/root"))), 0, "nothing was written");
+    # What the package replaces must survive a refusal.
+    fm_sh("mkdir -p /tmp/ark-fm/root/usr/bin; echo mine > /tmp/ark-fm/root/usr/bin/run");
+    var own = db_entry_new(str_from("modes"), str_from("0.9.0"), SOURCE_MARKETPLACE);
+    vec_push(pdbe_files(own), str_from("/usr/bin/run"));
+    pkg_db_register(amgr_db(mgr), own);
+    assert_eq(ares_success(fm_install(mgr, us)), 0, "refused as an upgrade too");
+    assert_eq(file_exists("/tmp/ark-fm/root/usr/bin/run"), 1, "and the installed version is still there");
+
+    test_group("file modes: installed from a trusted signer");
+    mgr = fm_mgr();
+    fm_trust();
+    r = fm_install(mgr, sg);
+    assert_eq(ares_success(r), 1, "installs");
+    assert_eq(fm_mode("/usr/bin/run"), 0x1ED, "0755");
+    assert_eq(fm_mode("/etc/modes.conf"), 0x1A4, "0644");
+    assert_eq(fm_mode("/usr/bin/suid"), 0x9ED, "4755");
+    assert_eq(fm_mode("/var/lib/modes/secret"), 0x180, "0600");
+    assert_eq(fm_mode("/usr/share/modes/ro/file"), 0x124, "0444");
+    assert_eq(fm_mode("/usr/bin"), 0x1ED, "directory 0755");
+    assert_eq(fm_mode("/var/lib/modes"), 0x1E8, "directory 0750");
+    assert_eq(fm_mode("/var/spool/modes"), 0x3FF, "directory 1777");
+    assert_eq(fm_mode("/usr/share/modes/ro"), 0x16D, "directory 0555, with a file in it");
+    assert_eq(fm_sh("/tmp/ark-fm/root/usr/bin/alias | grep -q run"), 0, "the program runs, through its symlink");
+    assert_eq(vec_len(ares_notes(r)), 1, "one note");
+    assert(fm_noted(r, "modes: setuid/setgid files installed: /usr/bin/suid (4755)"), "naming the setuid file");
+
+    test_group("file modes: the umask does not change them");
+    mgr = fm_mgr();
+    fm_trust();
+    var mask = syscall(95, 0x3F);                  # umask(077); Linux x86_64, as is this suite
+    var ur = fm_install(mgr, sg);
+    syscall(95, mask);
+    assert_eq(ares_success(ur), 1, "installs under umask 077");
+    assert_eq(fm_mode("/usr/bin/run"), 0x1ED, "file 0755");
+    assert_eq(fm_mode("/usr/bin"), 0x1ED, "directory 0755");
+
+    test_group("setuid: --allow-setuid");
+    mgr = fm_mgr();
+    acfg_set_allow_setuid(amgr_config(mgr), 1);
+    r = fm_install(mgr, us);
+    assert_eq(ares_success(r), 1, "an unsigned package installs");
+    assert_eq(fm_mode("/usr/bin/suid"), 0x9ED, "4755");
+    assert(fm_noted(r, "/usr/bin/suid (4755)"), "and the user is still told");
+    mgr = fm_mgr();
+    acfg_set_allow_setuid(amgr_config(mgr), 1);
+    acfg_set_require_signed(amgr_config(mgr), 1);
+    assert_eq(ares_success(fm_install(mgr, us)), 0, "it does not loosen require_signed");
+    assert_eq(acfg_allow_setuid(ark_config_default()), 0, "off by default");
+    file_write_all("/tmp/ark-fm/ark.toml", "[ark]\nallow_setuid = \"true\"\n", 28);
+    assert_eq(acfg_allow_setuid(load_config_from(str_from("/tmp/ark-fm/ark.toml"))), 0, "and not settable from a config file");
+
+    test_group("setuid: a bit cannot be inherited");
+    # An unsigned package with no setuid file, over a setuid one that is there already.
+    mgr = fm_mgr();
+    assert_eq(fm_forge(us, x, "/usr/bin/suid", 0x1ED, 33), 0, "the fixture without its setuid bit");
+    fm_sh("mkdir -p /tmp/ark-fm/root/usr/bin; cd /tmp/ark-fm/root/usr/bin; echo old > suid; chmod 4755 suid; ln suid /tmp/ark-fm/link");
+    r = fm_install(mgr, x);
+    assert_eq(ares_success(r), 1, "installs");
+    assert_eq(vec_len(ares_notes(r)), 0, "nothing to say");
+    assert_eq(fm_mode("/usr/bin/suid"), 0x1ED, "the new file has the package's mode");
+    assert_eq(fm_sh("grep -qx old /tmp/ark-fm/link"), 0, "it is a new file, not the old one rewritten");
+    assert_eq(ark_path_mode("/tmp/ark-fm/link"), 0x180, "and a hard link to the old one lost its setuid bit");
+    # The same for removal.
+    mgr = fm_mgr();
+    fm_trust();
+    fm_install(mgr, sg);
+    fm_sh("ln /tmp/ark-fm/root/usr/bin/suid /tmp/ark-fm/link");
+    assert_eq(ares_success(ark_pkg_remove_inner(mgr, str_from("modes"), "/tmp/ark-fm/root", 0)), 1, "removed");
+    assert_eq(file_exists("/tmp/ark-fm/root/usr/bin/suid"), 0, "the file is gone");
+    assert_eq(ark_path_mode("/tmp/ark-fm/link"), 0x180, "and a link to it is no longer setuid");
+    # A symlink where a file goes is replaced, not written through.
+    mgr = fm_mgr();
+    fm_sh("mkdir -p /tmp/ark-fm/root/etc; echo keep > /tmp/ark-fm/target; ln -s /tmp/ark-fm/target /tmp/ark-fm/root/etc/modes.conf");
+    fm_forge(us, x, "/usr/bin/suid", 0x1ED, 33);
+    assert_eq(ares_success(fm_install(mgr, x)), 1, "installs over a symlink");
+    assert_eq(fm_sh("grep -qx keep /tmp/ark-fm/target && test ! -L /tmp/ark-fm/root/etc/modes.conf"), 0, "its target is untouched");
+
+    # Should the name be taken again between the unlink and the create, that is a failure.
+    var got = alloc(8);
+    fm_sh("echo mine > /tmp/ark-fm/taken; ln -s /tmp/ark-fm/nowhere /tmp/ark-fm/dangling");
+    assert(ark_create_file("/tmp/ark-fm/taken", "new", 3, 0x1ED, got) < 0, "an existing file is not opened");
+    assert(ark_create_file("/tmp/ark-fm/dangling", "new", 3, 0x1ED, got) < 0, "nor a symlink followed");
+    assert_eq(fm_sh("grep -qx mine /tmp/ark-fm/taken && test ! -e /tmp/ark-fm/nowhere"), 0, "both are as they were");
+
+    test_group("file modes: directories that exist keep theirs");
+    mgr = fm_mgr();
+    fm_sh("mkdir -p /tmp/ark-fm/root/var/spool/modes /tmp/ark-fm/root/var/lib/modes; chmod 700 /tmp/ark-fm/root/var/spool/modes; chmod 750 /tmp/ark-fm/root/var/lib/modes");
+    fm_forge(us, x, "/usr/bin/suid", 0x1ED, 33);
+    r = fm_install(mgr, x);
+    assert_eq(ares_success(r), 1, "installs");
+    assert_eq(fm_mode("/var/spool/modes"), 0x1C0, "0700 stays, though the package says 1777");
+    assert_eq(vec_len(ares_notes(r)), 1, "one note: a matching directory is not mentioned");
+    assert(fm_noted(r, "modes: kept the mode of existing directories: /var/spool/modes (is 0700, the package says 1777)"), "which one, and both modes");
+    assert_eq(fm_mode("/usr/share/modes/ro"), 0x16D, "the new ones have theirs");
+
+    test_group("file modes: an old v1 package");
+    mgr = fm_mgr();
+    r = fm_install(mgr, "tests/fixtures/sample-unsigned.ark");
+    assert_eq(ares_success(r), 1, "still installs, unsigned");
+    file_write_all("/tmp/ark-fm/plain", "x", 1);
+    assert_eq(fm_mode("/usr/bin/app"), ark_path_mode("/tmp/ark-fm/plain"), "its files are ordinary 0644 ones");
+    assert(fm_noted(r, "an old package (.ark format 1) with no file modes"), "and the user is told");
+    fm_sh("chmod 4755 /tmp/ark-fm/root/usr/bin/app");
+    fm_install(mgr, "tests/fixtures/sample-unsigned.ark");
+    assert_eq(fm_mode("/usr/bin/app"), ark_path_mode("/tmp/ark-fm/plain"), "it cannot leave a setuid file behind either");
+
+    test_group("file modes: a package from a later format");
+    var buf = alloc(65536);
+    var n = file_read_all(us, buf, 65536);
+    store8(buf + 4, 3);
+    file_write_all(x, buf, n);
+    r = fm_install(mgr, x);
+    assert_eq(ares_success(r), 0, "format 3 is refused");
+    assert(has(ares_message(r), "package is in .ark format 3, and this ark reads up to 2"), "and says why");
+    store8(buf + 4, 2); store8(buf + 6, 4);        # an unknown header flag, root hash redone
+    file_write_all(x, buf, n);
+    fm_forge(x, x, "/usr/bin/run", 0x1ED, 33);
+    assert_eq(ark_pkg_read(x, 1048576), 0, "an unknown flag in format 2 is refused");
+
+    test_group("file modes: notes from every way to install");
+    mgr = fm_mgr();
+    fm_trust();
+    fm_sh("mkdir -p /tmp/ark-fm/in; cp tests/fixtures/modes/signed.ark tests/fixtures/sample-signed.ark /tmp/ark-fm/in/");
+    r = ark_install_dir(mgr, str_from("/tmp/ark-fm/in"), str_from("/tmp/ark-fm/root"));
+    assert_eq(ares_success(r), 1, "--dir");
+    assert(fm_noted(r, "/usr/bin/suid (4755)"), "names the setuid file");
+    assert(fm_noted(r, "myapp: an old package"), "and the old package");
+    mgr = fm_mgr();
+    fm_trust();
+    var cfg = amgr_config(mgr);
+    store64(cfg + 48, str_from("/tmp/ark-fm/cache"));
+    acfg_set_native_root(cfg, str_from("/tmp/ark-fm/root"));
+    fm_sh("mkdir -p /tmp/ark-fm/cache; cp tests/fixtures/modes/signed.ark /tmp/ark-fm/cache/modes-1_0_0.ark");
+    var plan = install_plan_new();
+    vec_push(iplan_steps(plan), step_marketplace_install(str_from("modes"), str_from("1.0.0")));
+    r = exec_plan(mgr, plan, 0);
+    assert_eq(ares_success(r), 1, "a resolved plan");
+    assert(fm_noted(r, "/usr/bin/suid (4755)"), "names the setuid file");
+    # Replacing a file in the package's own 0555 directory takes root, or this.
+    if (sys_geteuid() != 0) {
+        assert_eq(ares_success(exec_plan(mgr, plan, 0)), 0, "a user cannot upgrade inside a read-only directory");
+        sys_chmod("/tmp/ark-fm/root/usr/share/modes/ro", 0x1ED);
+    }
+    vec_push(iplan_steps(plan), step_marketplace_install(str_from("absent"), str_from("1.0.0")));
+    r = exec_plan(mgr, plan, 0);
+    assert_eq(ares_success(r), 0, "a plan that fails at a later step");
+    assert(fm_noted(r, "/usr/bin/suid (4755)"), "still names what the earlier one installed");
+
+    test_group("file modes: verify");
+    var full = vec_new();
+    vec_push(full, str_from("/tmp/ark-fm/root/var/lib/modes/secret"));
+    var ve = db_entry_new(str_from("private"), str_from("1.0"), SOURCE_MARKETPLACE);
+    store64(ve + 56, full);
+    pkg_db_register(amgr_db(mgr), ve);
+    assert(has(ares_message(state_run(mgr, CMD_VERIFY, "private")), "Issues found: 0"), "a file its owner can read");
+    if (sys_geteuid() != 0) {
+        sys_chmod("/tmp/ark-fm/root/var/lib/modes/secret", 0);
+        var vt = ares_message(state_run(mgr, CMD_VERIFY, "private"));
+        assert(has(vt, "not checked, no permission to read: /tmp/ark-fm/root/var/lib/modes/secret"), "one it cannot is not 'missing'");
+        sys_chmod("/tmp/ark-fm/root/var/lib/modes", 0);
+        vt = ares_message(state_run(mgr, CMD_VERIFY, "private"));
+        assert(has(vt, "not checked, no permission to read: "), "nor one in a directory it cannot search");
+    }
+    fm_sh("chmod -R u+rwx /tmp/ark-fm; rm -rf /tmp/ark-fm");
+    return 0;
+}
+
+# =========================================================================
+# The package cache and who signed what is in it (ADR 0004)
+# =========================================================================
+
+# A scratch manager (fm_mgr) whose cache and native root are in the scratch area, with
+# `fixture` in the cache as <name>-<version>.ark. Nothing is trusted yet.
+fn ct_mgr(fixture, cached) {
+    var mgr = fm_mgr();
+    var cfg = amgr_config(mgr);
+    store64(cfg + 48, str_from("/tmp/ark-fm/cache"));
+    acfg_set_native_root(cfg, str_from("/tmp/ark-fm/root"));
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "mkdir -p /tmp/ark-fm/cache; cp ");
+    str_builder_add_cstr(sb, fixture);
+    str_builder_add_cstr(sb, " /tmp/ark-fm/cache/");
+    str_builder_add_cstr(sb, cached);
+    fm_sh(str_cstr(str_builder_build(sb)));
+    return mgr;
+}
+
+# Trust the key that signed the sample fixture.
+fn ct_trust() {
+    var pk = apkg_pubkey(ark_pkg_read("tests/fixtures/sample-signed.ark", 1048576));
+    return file_write_all("/tmp/ark-fm/trusted_keys", pk, strlen(pk));
+}
+
+# Run a one-step plan through the executor.
+fn ct_run(mgr, step) {
+    var plan = install_plan_new();
+    vec_push(iplan_steps(plan), step);
+    return exec_plan(mgr, plan, 0);
+}
+
+fn ct_mkt_step() { return step_marketplace_install(str_from("myapp"), str_from("2.1.0")); }
+fn ct_app() { return file_exists("/tmp/ark-fm/root/usr/bin/app"); }
+fn ct_cached() { return file_exists("/tmp/ark-fm/cache/myapp-2_1_0.ark"); }
+
+# What `ark install myapp@2.1.0 --marketplace` does when the package is in the cache.
+fn ct_marketplace(mgr) {
+    return ark_marketplace_install(mgr, str_from("https://example.invalid/"), str_from("/tmp/ark-fm/cache"),
+      str_from("myapp"), str_from("2.1.0"), str_from("/tmp/ark-fm/root"), 1048576);
+}
+
+# `ark install <name>@<ver> --marketplace`, as ct_marketplace but for any name and version.
+fn ct_ask(mgr, name, ver) {
+    return ark_marketplace_install(mgr, str_from("https://example.invalid/"), str_from("/tmp/ark-fm/cache"),
+      str_from(name), str_from(ver), str_from("/tmp/ark-fm/root"), 1048576);
+}
+
+# Redo the root hash of an unsigned package in memory and install it as a local file.
+# 1 if it installed, 0 if it was refused for having no name or version, else -1.
+fn ct_blanked(body, n) {
+    var mgr = fm_mgr();
+    sha256_global_init();
+    var ctx = sha256_init();
+    sha256_update(ctx, body, n - 33);
+    sha256_finalize(ctx, body + n - 33);
+    fl_free(ctx);
+    file_write_all("/tmp/ark-fm/b.ark", body, n);
+    var r = fm_install(mgr, "/tmp/ark-fm/b.ark");
+    if (ares_success(r) == 1) { return 1; }
+    if (has(ares_message(r), "does not say its name and version") == 1) { return 0; }
+    return 0 - 1;
+}
+
+# The sample package is myapp 2.1.0. Its signer is trusted throughout: a signature
+# says who made a package, not that it is the one that was asked for.
+fn test_package_identity() {
+    var sg = "tests/fixtures/sample-signed.ark";
+    test_group("identity: --marketplace gets what it asked for");
+    var mgr = ct_mgr(sg, "other-9_9_0.ark");
+    ct_trust();
+    var r = ct_ask(mgr, "other", "9.9.0");
+    assert_eq(ares_success(r), 0, "another package -> refused");
+    assert(has(ares_message(r), "ark: refusing install — asked for other 9.9.0, but the package is myapp 2.1.0"), "and says what came");
+    assert_eq(ct_app(), 0, "nothing was written");
+    assert_eq(pkg_db_count(amgr_db(mgr)), 0, "or registered");
+    assert_eq(file_exists("/tmp/ark-fm/cache/other-9_9_0.ark"), 0, "or kept in the cache");
+    mgr = ct_mgr(sg, "other-2_1_0.ark");
+    ct_trust();
+    assert_eq(ares_success(ct_ask(mgr, "other", "2.1.0")), 0, "another package with the same version -> refused");
+    mgr = ct_mgr(sg, "myapp-3_0_0.ark");
+    ct_trust();
+    assert_eq(ares_success(ct_ask(mgr, "myapp", "3.0.0")), 0, "an older version -> refused");
+    assert_eq(ct_app(), 0, "nothing was written");
+    # Cache names have '_' for '.', so this asks for the same file.
+    mgr = ct_mgr(sg, "myapp-2_1_0.ark");
+    ct_trust();
+    assert_eq(ares_success(ct_ask(mgr, "myapp", "2_1_0")), 0, "another version with the same cache name -> refused");
+    mgr = ct_mgr(sg, "myapp-2_1_0.ark");
+    ct_trust();
+    assert_eq(ares_success(ct_ask(mgr, "myapp", "2.1.0")), 1, "the right one installs");
+
+    test_group("identity: a resolved plan gets what it asked for");
+    mgr = ct_mgr(sg, "myapp-3_0_0.ark");
+    ct_trust();
+    r = ct_run(mgr, step_marketplace_install(str_from("myapp"), str_from("3.0.0")));
+    assert_eq(ares_success(r), 0, "marketplace step, an older version -> refused");
+    assert(has(ares_message(r), "asked for myapp 3.0.0, but the package is myapp 2.1.0"), "and says what came");
+    acfg_set_system_backend(amgr_config(mgr), BACKEND_NATIVE);
+    r = ct_run(mgr, step_system_install(str_from("myapp"), str_from("3.0.0")));
+    assert_eq(ares_success(r), 0, "native system step -> refused");
+    assert_eq(ct_app(), 0, "nothing was written");
+
+    test_group("identity: a package has to have a name and a version");
+    # Blank out a manifest key or value in the unsigned fixture and redo the root hash.
+    var body = alloc(4096);
+    var bn = file_read_all("tests/fixtures/sample-unsigned.ark", body, 4096);
+    var nat = 0;
+    while (memeq(body + nat, "name = \"myapp\"", 14) == 0) { nat = nat + 1; }
+    memcpy(body + nat, "xame", 4);
+    assert_eq(ct_blanked(body, bn), 0, "no name: refused, not a crash");
+    memcpy(body + nat, "name = \"\"     ", 14);
+    assert_eq(ct_blanked(body, bn), 0, "an empty name: refused");
+    memcpy(body + nat, "name = \"myapp\"", 14);
+    memcpy(body + nat + 15, "xersion", 7);
+    assert_eq(ct_blanked(body, bn), 0, "no version: refused");
+    memcpy(body + nat + 15, "version", 7);
+    assert_eq(ct_blanked(body, bn), 1, "with both, it installs");
+
+    test_group("identity: a local file is whatever the user named");
+    mgr = ct_mgr(sg, "anything.ark");
+    assert_eq(ares_success(fm_install(mgr, "/tmp/ark-fm/cache/anything.ark")), 1, "installs under any file name");
+    assert_eq(pkg_db_is_installed(amgr_db(mgr), str_from("myapp")), 1, "as the package it is");
+    fm_sh("rm -rf /tmp/ark-fm");
+    return 0;
+}
+
+fn test_cache_trust() {
+    var sg = "tests/fixtures/sample-signed.ark";
+    var us = "tests/fixtures/sample-unsigned.ark";
+    var c = "myapp-2_1_0.ark";
+
+    test_group("cache: a marketplace step needs a trusted signer");
+    var mgr = ct_mgr(sg, c);
+    var r = ct_run(mgr, ct_mkt_step());
+    assert_eq(ares_success(r), 0, "signed by a key nobody trusts -> refused");
+    assert_eq(ct_app(), 0, "nothing was written");
+    assert_eq(pkg_db_is_installed(amgr_db(mgr), str_from("myapp")), 0, "or registered");
+    assert_eq(txn_status(vec_get(txn_log_recent(amgr_log(mgr), 1), 0)), TXN_FAILED, "the transaction is recorded as failed");
+    mgr = ct_mgr(us, c);
+    assert_eq(ares_success(ct_run(mgr, ct_mkt_step())), 0, "unsigned -> refused");
+    mgr = ct_mgr(us, c);
+    acfg_set_allow_setuid(amgr_config(mgr), 1);
+    assert_eq(ares_success(ct_run(mgr, ct_mkt_step())), 0, "--allow-setuid does not change that");
+    mgr = ct_mgr(sg, c);
+    ct_trust();
+    assert_eq(ares_success(ct_run(mgr, ct_mkt_step())), 1, "signed by a trusted key -> installs");
+    assert_eq(ct_app(), 1, "and is there");
+
+    test_group("cache: a package --marketplace refuses does not stay");
+    mgr = ct_mgr(sg, c);
+    r = ct_marketplace(mgr);
+    assert_eq(ares_success(r), 0, "refused");
+    assert_eq(ct_cached(), 0, "and gone from the cache");
+    assert_eq(acfg_require_signed(amgr_config(mgr)), 0, "the configured policy is not changed by it");
+    mgr = ct_mgr("/dev/null", c);
+    assert_eq(ares_success(ct_marketplace(mgr)), 0, "a damaged download fails");
+    assert_eq(ct_cached(), 0, "and does not block the next one");
+    mgr = ct_mgr(sg, c);
+    ct_trust();
+    assert_eq(ares_success(ct_marketplace(mgr)), 1, "a trusted one installs");
+    assert_eq(ct_cached(), 1, "and stays cached");
+
+    test_group("cache: a download gets its cache name only once it is checked");
+    var cp = "/tmp/ark-fm/cache/myapp-2_1_0.ark";
+    var part = ark_cache_part_path(cp);
+    assert_eq(str_starts_with(str_from(part), str_from("/tmp/ark-fm/cache/myapp-2_1_0.ark.")), 1, "it lands beside the cached name");
+    assert_eq(apkg_is_ark_path(str_from(part)), 0, "under one that --dir would not pick up");
+    mgr = ct_mgr(sg, "other");
+    var body = alloc(4096);
+    var bn = file_read_all(sg, body, 4096);
+    file_write_all(part, body, bn);
+    r = ark_marketplace_install_file(mgr, part, cp, "/tmp/ark-fm/root", 1048576,
+      str_from("myapp"), str_from("2.1.0"));
+    assert_eq(ares_success(r), 0, "an untrusted download is refused");
+    assert(has(ares_message(r), "package signer not trusted (marketplace package): its key is not in /tmp/ark-fm/trusted_keys"), "and the reason names the trust file");
+    assert_eq(vec_len(dir_list(str_from("/tmp/ark-fm/cache"))), 1, "neither name is left behind");
+    ct_trust();
+    file_write_all(part, body, bn);
+    assert_eq(ares_success(ark_marketplace_install_file(mgr, part, cp, "/tmp/ark-fm/root", 1048576,
+          str_from("myapp"), str_from("2.1.0"))), 1, "a trusted one installs");
+    assert_eq(file_exists(part), 0, "the download name is gone");
+    assert_eq(fm_sh("cmp -s /tmp/ark-fm/cache/other /tmp/ark-fm/cache/myapp-2_1_0.ark"), 0, "and the package is cached whole");
+
+    test_group("cache: an install that fails for another reason keeps the package");
+    mgr = ct_mgr(sg, c);
+    ct_trust();
+    fm_sh("rm -rf /tmp/ark-fm/root; echo x > /tmp/ark-fm/root");
+    assert_eq(ares_success(ct_marketplace(mgr)), 0, "the root is not a directory");
+    assert_eq(ct_cached(), 1, "the trusted package stays cached");
+
+    test_group("cache: refusals say what is wrong");
+    mgr = ct_mgr(us, c);
+    assert(has(ares_message(ct_run(mgr, ct_mkt_step())), "package signer not trusted (marketplace package): it is not signed"), "unsigned");
+    mgr = ct_mgr(us, c);
+    acfg_set_require_signed(amgr_config(mgr), 1);
+    assert(has(ares_message(fm_install(mgr, us)), "package signer not trusted (require_signed): it is not signed"), "by policy");
+
+    test_group("cache: a native system step follows require_signed");
+    mgr = ct_mgr(us, c);
+    acfg_set_system_backend(amgr_config(mgr), BACKEND_NATIVE);
+    var sys = step_system_install(str_from("myapp"), str_from("2.1.0"));
+    assert_eq(ares_success(ct_run(mgr, sys)), 1, "unsigned installs by default, as a local file does");
+    mgr = ct_mgr(us, c);
+    acfg_set_system_backend(amgr_config(mgr), BACKEND_NATIVE);
+    acfg_set_require_signed(amgr_config(mgr), 1);
+    assert_eq(ares_success(ct_run(mgr, sys)), 0, "and is refused when signatures are required");
+    fm_sh("rm -rf /tmp/ark-fm");
+    return 0;
+}
+
+# 1 if `a` is older than `b` for a package from `src`.
+fn lt_older(a, b, src) { return ark_version_older(str_from(a), str_from(b), src); }
+
+# The refusal for a marketplace whose latest version of myapp is `latest`, while `have`
+# is installed from `src`; "" when it may be installed.
+fn lt_refusal(have, src, latest) {
+    var mgr = fm_mgr();
+    pkg_db_register(amgr_db(mgr), db_entry_new(str_from("myapp"), str_from(have), src));
+    var r = ark_latest_refusal(mgr, str_from("myapp"), str_from(latest));
+    if (r == 0) { return str_from(""); }
+    return r;
+}
+
+fn test_latest_downgrade() {
+    test_group("latest: which version is older");
+    assert_eq(lt_older("2.1.0", "3.0.0", SOURCE_MARKETPLACE), 1, "2.1.0 < 3.0.0");
+    assert_eq(lt_older("3.0.0", "2.1.0", SOURCE_MARKETPLACE), 0, "and not the reverse");
+    assert_eq(lt_older("1.9.0", "1.10.0", SOURCE_MARKETPLACE), 1, "parts are numbers");
+    assert_eq(lt_older("1.0.0-rc.1", "1.0.0", SOURCE_MARKETPLACE), 1, "a pre-release is older than its release");
+    assert_eq(lt_older("1.0.0", "1.0.0-rc.1", SOURCE_MARKETPLACE), 0, "and not the reverse");
+    assert_eq(lt_older("2.1.0", "2.1.0", SOURCE_MARKETPLACE), 0, "the same version is not older");
+    assert_eq(lt_older("b8815", "b9000", SOURCE_MARKETPLACE), 1, "a version that is not SemVer");
+    assert_eq(lt_older("1.0.0+1", "1.0.0+2", SOURCE_MARKETPLACE), 1, "an older build of one version");
+    assert_eq(lt_older("10.3p1", "10.3p2", SOURCE_COMMUNITY), 1, "community: a patch letter");
+    assert_eq(lt_older("2.0-1", "1:1.0-1", SOURCE_COMMUNITY), 1, "community: an epoch comes first");
+
+    test_group("latest: an older one is refused");
+    assert(str_eq_cstr(lt_refusal("3.0.0", SOURCE_MARKETPLACE, "2.1.0"),
+        "ark: refusing install — myapp 3.0.0 is installed, and the marketplace says the latest is 2.1.0. To go back on purpose, ask for myapp@2.1.0"),
+      "with both versions and the way round it");
+    assert_eq(str_len(lt_refusal("2.1.0", SOURCE_MARKETPLACE, "2.1.0")), 0, "the same version reinstalls");
+    assert_eq(str_len(lt_refusal("2.0.0", SOURCE_MARKETPLACE, "2.1.0")), 0, "a newer one installs");
+    assert(has(lt_refusal("1:1.0-1", SOURCE_COMMUNITY, "2.0-1"), "refusing install"), "the order follows the installed package's source");
+    var mgr = fm_mgr();
+    assert_eq(ark_latest_refusal(mgr, str_from("myapp"), str_from("0.1.0")), 0, "a package that is not installed has nothing to go back from");
+    # A name as ark passes it on, cut out of a longer string.
+    pkg_db_register(amgr_db(mgr), db_entry_new(str_from("myapp"), str_from("3.0.0"), SOURCE_MARKETPLACE));
+    assert(ark_latest_refusal(mgr, str_sub(str_from("myapp-extra"), 0, 5), str_from("2.1.0")) != 0, "a name that is a slice is found");
+    pdb_set_loaded_ok(amgr_db(mgr), 0);
+    var ur = ark_latest_refusal(mgr, str_from("absent"), str_from("2.1.0"));
+    assert(ur != 0, "an unreadable database is not an empty one");
+    if (ur != 0) { assert(has(ur, "cannot tell which version of absent is installed"), "and the reason says so"); }
+
+    test_group("latest: a named version may go back");
+    mgr = ct_mgr("tests/fixtures/sample-signed.ark", "myapp-2_1_0.ark");
+    ct_trust();
+    pkg_db_register(amgr_db(mgr), db_entry_new(str_from("myapp"), str_from("3.0.0"), SOURCE_MARKETPLACE));
+    store64(amgr_config(mgr) + 48, str_from("/tmp/ark-fm/cache"));
+    var r = ark_marketplace_install_arg(mgr, str_from("https://example.invalid/"), str_from("myapp@2.1.0"), str_from("/tmp/ark-fm/root"));
+    assert_eq(ares_success(r), 1, "myapp@2.1.0 over 3.0.0 installs");
+    assert(str_eq_cstr(pdbe_version(pkg_db_get(amgr_db(mgr), "myapp")), "2.1.0"), "and is recorded");
+    fm_sh("rm -rf /tmp/ark-fm");
+    return 0;
+}
+
+# =========================================================================
 # Main test runner
 # =========================================================================
 
@@ -2155,6 +2734,10 @@ fn test_main() {
     test_install_dir_batch();
     test_txn_log_reload();
     test_load_config_from();
+    test_file_modes();
+    test_cache_trust();
+    test_package_identity();
+    test_latest_downgrade();
     return assert_summary();
 }
 

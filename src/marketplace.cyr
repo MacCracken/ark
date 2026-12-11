@@ -10,6 +10,9 @@
 #
 # A cache hit (the `.ark` already present under cache_dir) skips the
 # network entirely — which also makes the install path offline-testable.
+#
+# Nothing gets a cache name before its signer has been checked, because a later
+# `ark install <name>` reads the cache with no marketplace involved (ADR 0005).
 # =========================================================================
 
 # Local cache path for an artifact: <cache_dir>/<name>-<version>.ark, with
@@ -25,9 +28,10 @@ fn ark_marketplace_cache_path(cache_dir, name, version) {
 # Download a marketplace package's `.ark` from `base_url` (skipping the fetch
 # on a cache hit), then install it via the native installer. ark drives mela's
 # registry client — `mela_fetch_artifact` (mela 0.9.5) applies the download
-# guards + sandhi HTTP/TLS transport and writes the artifact verbatim to ark's
-# chosen `.ark` cache path (format-agnostic, not mela's `.agnos-agent` layout);
-# then ark_pkg_install verifies, lays down, and registers. `install_root` "" = real root.
+# guards + sandhi HTTP/TLS transport and writes the artifact verbatim to the path
+# ark gives it (format-agnostic, not mela's `.agnos-agent` layout): a `.part` file,
+# which ark_marketplace_install_file checks, caches, lays down, and registers.
+# `install_root` "" = real root.
 fn ark_marketplace_install(mgr, base_url, cache_dir, name, version, install_root, max_len) {
     if (validate_path_segment(name) == 0) {
         return ark_result_new(0, str_from("ark: invalid marketplace package name"),
@@ -39,10 +43,12 @@ fn ark_marketplace_install(mgr, base_url, cache_dir, name, version, install_root
     }
     var cache_path = ark_marketplace_cache_path(cache_dir, name, version);
     var cpath = str_data(cache_path);
+    var from = cpath;
     if (file_exists(cpath) == 0) {
         apkg_mkdir_p(str_data(cache_dir));
+        from = ark_cache_part_path(cpath);
         var client = registry_client_new(base_url, cache_dir);
-        var n = mela_fetch_artifact(client, name, version, cache_path);
+        var n = mela_fetch_artifact(client, name, version, str_from(from));
         if (n <= 0) {
             return ark_result_new(0,
               str_from("ark: marketplace download failed (offline or server unavailable)"),
@@ -53,10 +59,39 @@ fn ark_marketplace_install(mgr, base_url, cache_dir, name, version, install_root
     if (install_root != 0) {
         if (str_len(install_root) > 0) { iroot = str_data(install_root); }
     }
-    # Marketplace is an untrusted source: always require a trusted signer
-    # (fail closed), regardless of the global require_signed default.
-    acfg_set_require_signed(amgr_config(mgr), 1);
-    return ark_pkg_install(mgr, cpath, iroot, max_len);
+    return ark_marketplace_install_file(mgr, from, cpath, iroot, max_len, name, version);
+}
+
+# Where a download goes until it is checked: the cache path and this process's id, so
+# that two arks fetching one package do not write into each other's file. Nothing
+# reads a name that does not end in .ark.
+fn ark_cache_part_path(cpath) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, cpath);
+    str_builder_add_cstr(sb, ".");
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, ".part");
+    return str_cstr(str_builder_build(sb));
+}
+
+# Check the package at `from`, a fresh download or the cached file itself, and
+# install it. The marketplace is an untrusted source, so its signer has to be
+# trusted whatever require_signed says (fail closed), and it has to be the `name` and
+# `version` that were asked for: a trusted key signs more than one package. One that
+# does not pass is deleted; one that does is kept as `cpath`. What gets installed is
+# the copy that was checked, not a second read of the file.
+fn ark_marketplace_install_file(mgr, from, cpath, install_root, max_len, name, version) {
+    var why = alloc(8);
+    var p = ark_pkg_open(amgr_config(mgr), from, max_len, ark_want_new(1, name, version), why);
+    if (p == 0) {
+        ark_unlink(from);
+        return ark_result_new(0, load64(why), vec_new(), SOURCE_MARKETPLACE);
+    }
+    if (streq(from, cpath) == 0) {
+        # A cache that cannot be written costs a download next time, not this install.
+        if (ark_rename(from, cpath) != 0) { ark_unlink(from); }
+    }
+    return ark_pkg_install_opened(mgr, p, install_root, 1, SOURCE_MARKETPLACE);
 }
 
 # Resolve a package's "latest" concrete version from the mela manifest endpoint
@@ -68,6 +103,54 @@ fn ark_marketplace_resolve_latest(base_url, name) {
     var man = manifest_from_json(resp);
     if (man == 0) { return 0; }
     return man_version(man);
+}
+
+# 1 when version `a` is older than `b`, for a package from `src`. The order is the one
+# nous offers updates by: Debian's for community and system packages, SemVer for the
+# rest. nous reads SemVer leniently, so two versions it finds equal may still differ
+# ("b8815" and "b9000" are both 0.0.0 to it, and so are builds "1.0.0+1" and
+# "1.0.0+2"). Debian's order settles those.
+fn ark_version_older(a, b, src) {
+    if (str_eq(a, b) == 1) { return 0; }
+    if (src != SOURCE_COMMUNITY && src != SOURCE_SYSTEM) {
+        var sa = semver_parse(a);
+        var sb = semver_parse(b);
+        if (sa != 0 && sb != 0) {
+            var c = semver_cmp(sa, sb);
+            if (c != 0) { return c < 0; }
+        }
+    }
+    return nous_deb_version_cmp(a, b) < 0;
+}
+
+# Why `latest`, the version a marketplace gave for `name` when the user named none,
+# may not be installed, as a Str, or 0 when it may (ADR 0005). Nothing signs that
+# answer, so it may not take an installed package back to an older version. A user who
+# names the version can.
+fn ark_latest_refusal(mgr, name, latest) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: refusing install — ");
+    var problem = ark_db_problem(mgr);
+    if (problem != 0) {
+        str_builder_add_cstr(sb, "cannot tell which version of ");
+        str_builder_add(sb, name);
+        str_builder_add_cstr(sb, " is installed: ");
+        str_builder_add(sb, problem);
+        return str_builder_build(sb);
+    }
+    var entry = pkg_db_get(amgr_db(mgr), str_cstr(name));
+    if (entry == 0) { return 0; }
+    if (ark_version_older(latest, pdbe_version(entry), pdbe_source(entry)) == 0) { return 0; }
+    str_builder_add(sb, name);
+    str_builder_add_cstr(sb, " ");
+    str_builder_add(sb, pdbe_version(entry));
+    str_builder_add_cstr(sb, " is installed, and the marketplace says the latest is ");
+    str_builder_add(sb, latest);
+    str_builder_add_cstr(sb, ". To go back on purpose, ask for ");
+    str_builder_add(sb, name);
+    str_builder_add_cstr(sb, "@");
+    str_builder_add(sb, latest);
+    return str_builder_build(sb);
 }
 
 # Available-version lookup for nous's resolver_check_updates (1.1.3). nous calls
@@ -87,7 +170,8 @@ fn ark_avail_lookup(name, source) {
 
 # CLI glue: `ark install name[@version] --marketplace URL [--root DIR]`. Splits
 # `name@version`; when the `@version` is omitted, resolves "latest" via the mela
-# manifest endpoint (M1). Resolves the cache dir from config, then installs.
+# manifest endpoint (M1), which may not be older than what is installed
+# (ark_latest_refusal). Resolves the cache dir from config, then installs.
 fn ark_marketplace_install_arg(mgr, url, pkg_arg, root) {
     var data = str_data(pkg_arg);
     var n = str_len(pkg_arg);
@@ -118,6 +202,8 @@ fn ark_marketplace_install_arg(mgr, url, pkg_arg, root) {
               str_from("ark: could not resolve latest version (offline or unknown package)"),
               vec_new(), SOURCE_MARKETPLACE);
         }
+        var no = ark_latest_refusal(mgr, name, version);
+        if (no != 0) { return ark_result_new(0, no, vec_new(), SOURCE_MARKETPLACE); }
     } else {
         name = str_new(data, at);
         version = str_new(data + at + 1, n - at - 1);

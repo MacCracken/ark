@@ -61,6 +61,41 @@ ark install nginx --marketplace https://market.agnos.org/   # omit @version → 
 useful for inspection or unprivileged testing. The default (real root) needs
 appropriate privilege.
 
+### Marketplace packages
+
+ark installs a marketplace package only if it is signed by a key listed in
+`/etc/agnos/ark/trusted_keys` (one hex Ed25519 public key a line). That holds for
+`--marketplace` and for a package already in the cache, so it covers
+`ark install <name> --apply` and `ark upgrade --apply` too. It must also be the
+package and version you asked for. A download that does not pass is deleted.
+
+Without `@version` the marketplace says which version is the latest. ark refuses it if
+you have a newer one installed. To go back on purpose, name the version:
+`ark install <name>@<version> --marketplace <url>`. See [ADR 0005](../adr/0005-package-cache-trust.md).
+
+### Setuid programs
+
+Some packages install a program that runs as root for every user: shakti is one.
+ark installs a setuid or setgid file only if the package is signed by a key in that
+same `trusted_keys` file. Otherwise it refuses the package and names the file:
+
+```
+ERROR: ark: refusing install — shakti has setuid/setgid files and no trusted signature: /usr/bin/shakti (4755). …
+```
+
+To accept one package anyway, such as one you built yourself, add
+`--allow-setuid`. ark names the files it installed either way. See
+[ADR 0004](../adr/0004-file-modes-and-setuid.md).
+
+### `WARN:` lines after an install
+
+| ark says | meaning |
+|---|---|
+| `setuid/setgid files installed: …` | these run with their owner's privilege |
+| `an old package (.ark format 1) with no file modes …` | its files are 0644 and its programs cannot run: rebuild it with a current takumi |
+| `kept the mode of existing directories: …` | a directory was there already with another mode, and ark did not change it |
+| `could not set the mode of …` | the filesystem or the kernel does not support it (FAT; directories on agnos) |
+
 ## Removing packages
 
 ```bash
@@ -141,6 +176,9 @@ ark bazaar <subcmd> <query>                # browse the local community catalog
 - `--no-color` — disable ANSI color output.
 - `--apply` / `--dry-run` — see the execution model above (install/remove/upgrade).
 - `--root <dir>` — install root for local/marketplace `.ark` installs.
+- `--allow-setuid` — install setuid/setgid files from a package without a trusted
+  signature ([ADR 0004](../adr/0004-file-modes-and-setuid.md)). A `--marketplace`
+  install still needs a trusted signer. Not a config key.
 - `--system-backend <apt|apt-agnos|native>` — how `SOURCE_SYSTEM` steps lower
   (default `native` on AGNOS, `apt` elsewhere). Mirrors the `system_backend`
   config key. See [ADR 0002](../adr/0002-package-source-model.md).
