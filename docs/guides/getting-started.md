@@ -24,8 +24,11 @@ ark install nginx --apply      # → runs the plan (prompts to confirm first)
 - **`--dry-run`**: lower each step to its concrete command (`shakti -- …` for
   privileged steps) and print it — still runs nothing.
 - **`--apply`**: execute. System/marketplace installs and removals prompt for
-  confirmation (unless disabled in config). Each step is recorded to the
-  transaction log so a failure can be rolled back.
+  confirmation (unless disabled in config). The run becomes one record in the
+  transaction log: its result, the user, and how many steps it ran. (A local
+  `.ark` file that fails to install leaves no record.) If a step fails, ark stops
+  there. The steps before it stay done, and ark cannot
+  [roll them back](#holds-pins-rollback-backup).
 
 Privileged steps are wrapped as `shakti -- <cmd>`; shakti authenticates,
 checks policy, and runs them. ark itself never holds elevated privilege.
@@ -116,8 +119,9 @@ ark upgrade --apply             # execute (prompts to confirm)
 
 `ark upgrade` is plan-first like install/remove. It builds a **backend-aware**
 plan, **skips held packages and version/source-pinned ones**, accepts an
-optional package filter, and applies in a rollback-able transaction. `ark update`
-just reports what's available.
+optional package filter, and records the run as one transaction. ark cannot
+[roll an upgrade back](#holds-pins-rollback-backup). `ark update` just reports
+what's available.
 
 Update detection is multi-source: apt via nous's sysdb, plus marketplace/
 community via mela's `/latest`. **Marketplace/community detection only fires when
@@ -141,7 +145,7 @@ system can use, and takes its counts from the same list as `ark list`:
 
 ```
 OK: === ark status ===
-  Version: 1.5.4
+  Version: 1.5.5
   Strategy: SystemFirst
   System backend: native
   Marketplace dir: /var/lib/agnos/marketplace
@@ -166,10 +170,15 @@ OK: === ark status ===
 ```bash
 ark hold <pkg>     /  ark unhold <pkg>     # prevent / allow upgrades
 ark pin <pkg>      /  ark unpin <pkg>      # lock version (--source to also pin the source)
-ark rollback [txn-id]                      # reverse a committed transaction (latest if omitted)
+ark rollback [txn-id]                      # reverses nothing yet, see below
 ark backup         /  ark restore <path>   # snapshot / restore the package DB
 ark bazaar <subcmd> <query>                # browse the local community catalog
 ```
+
+`ark rollback` is meant to reverse a committed transaction, the latest one if you name
+none. It cannot do that yet: the log keeps how many steps a transaction had, not which
+ones. ark says that the transaction "has no recorded operations to reverse", exits 1 and
+changes nothing. A failed transaction it refuses as "not committed".
 
 ## Global flags
 
@@ -187,7 +196,7 @@ ark bazaar <subcmd> <query>                # browse the local community catalog
 
 ark reads an optional TOML config (first match wins, then defaults):
 `$ARK_CONFIG` → `./ark.toml` → `~/.config/ark/ark.toml` → `/etc/agnos/ark.toml`.
-User-writable sources are skipped when running as root.
+As root, ark reads only `/etc/agnos/ark.toml`: a user can set the other three.
 
 | Key | Meaning |
 |-----|---------|

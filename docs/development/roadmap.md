@@ -2,7 +2,7 @@
 
 > Per-release detail lives in [CHANGELOG.md](../../CHANGELOG.md). This roadmap
 > tracks the *shape*: what has shipped, what's open, and the forward AGNOS /
-> sovereignty track. Current release: **1.5.4**.
+> sovereignty track. Current release: **1.5.5**.
 
 ## Shipped
 
@@ -29,7 +29,7 @@
   compiles). Adversarially reviewed; 7 correctness fixes.
 - **1.1.1 — real `ark upgrade`.** Builds a backend-aware plan from available
   updates, drops held + pin-violating packages, honors a package filter, and
-  applies through the executor in a rollback-able transaction.
+  applies through the executor in one transaction.
 - **1.1.2 — `PackageDb` persistent round-trip (the reload fix).** `pkg_db_load`
   now reconstructs entries (the `json_v_parse(Str)` 6.3.5 `_str` mis-dispatch —
   use `bayan_json_v_parse_str(str_data, str_len)`) and `pkg_db_save` persists the
@@ -67,10 +67,15 @@
 - **1.5.4 (2026-12-10) — large packages.** ark installs a package with up to 2000 MiB of files; it refused any with
   more than 16, though its own limit was 256. It says when size is the reason, and a batch install no
   longer keeps every package in memory.
+- **1.5.5 (2026-12-24) — cyrius 6.7.24, and broken packages and full disks.** nous 1.7.6 / mela 1.6.0 /
+  agnostik 2.0.1. A package whose index lies about sizes or offsets is refused; one of them crashed ark. A failed
+  save or `ark restore` keeps the old `packages.json`, and the install or removal that could not be saved is reported
+  as failed. A control character in a package's name no longer reaches the terminal. Inflating goes through sankoch's
+  streaming decoder, and large packages install several times faster.
 
-**Deps (1.5.4):** cyrius 6.7.18; nous 1.7.5, mela 1.5.2, agnostik 2.0.0 (git; bayan
-1.11.1 via nous, satisfied by the stdlib fold); sigil 3.13.15, sandhi 1.13.7, sankoch
-2.8.9, bayan 1.11.1, sakshi 2.5.10 (cyrius stdlib).
+**Deps (1.5.5):** cyrius 6.7.24; nous 1.7.6, mela 1.6.0, agnostik 2.0.1 (git; bayan
+1.11.7 via nous, satisfied by the stdlib fold); sigil 3.14.9, sandhi 1.14.10, sankoch
+2.10.2, bayan 1.11.7, sakshi 2.7.1 (cyrius stdlib).
 
 ### Capabilities (verified against code, 2026-06-29)
 
@@ -87,14 +92,15 @@ What ark does today, end to end:
   per-file hashes), materialize (zip-slip/symlink-hardened), register in
   `PackageDb`. Local file (`ark install ./pkg.ark`), marketplace
   (`name[@version] --marketplace <url>`, resolve-"latest"), or a resolved plan —
-  all route to the same installer/remover, rollback-able.
+  all route to the same installer/remover.
 - **Authoritative, persistent store.** `PackageDb` is the installed-set of
   record (ark never shells `dpkg-query`); it round-trips to disk (held/pins/
   files/hashes/provenance survive across processes; a truncated/corrupt load
   refuses to clobber).
 - **`ark upgrade` / `ark update`.** Multi-source detection (apt via nous sysdb;
-  marketplace via mela `/latest`), held/pin-respecting, applied + rollback-able.
-- **Transactions** (begin/commit/rollback, source-aware reverse), **integrity
+  marketplace via mela `/latest`), held/pin-respecting, applied.
+- **Transactions** (begin/commit/rollback; the source-aware reverse works only within
+  one process, so `ark rollback` refuses: "Found at 1.4.3" below), **integrity
   checking**, **hold/unhold**, **pin/unpin** (version + source), **backup/
   restore**, **history**, **bazaar** local catalog browse, **shell completions**.
 - **Cross-target.** Builds for x86_64-linux and (cross-compiles for) agnos; the
@@ -104,16 +110,12 @@ What ark does today, end to end:
 
 This section lists only what 6.6.5 itself changes.
 
-- [ ] 6.6.5 honours the `--check` in `cyrius doc src/main.cyr --check` (the
-  cleanliness step at `CLAUDE.md:26` and `:39`). `src/main.cyr` defines no
-  fns, so the step still checks nothing. The 12 other modules in `src/` carry
-  305 undocumented fns. Point the step at the modules (`doc` takes 1..N files
-  from 6.6.5), and document them or record a baseline. See the cyrius
-  CHANGELOG [6.6.5] entry "The whole CLI took flags as file names, dropped
-  flags written after the operand, and dropped extra operands".
-  **Baseline at 1.4.3 (6.6.20), unchanged at 1.5.0 (6.7.9):** `cyrius doc
-  src/*.cyr --check` reports 91 documented / 305 undocumented and exits
-  non-zero; `src/main.cyr` alone is still 0 / 0.
+- [x] The documentation check of the cleanliness step in `CLAUDE.md` looked at
+  `src/main.cyr` only, which defines no fns. Done at 1.5.5: the step names every
+  module (`doc` takes 1..N files from 6.6.5).
+  **Baseline at 1.5.5:** `cyrius doc src/*.cyr --check` reports 161 documented /
+  304 undocumented and exits non-zero (91 / 305 at 1.4.3). The second number may
+  not grow.
 - [x] At the bump, re-run `cyrius deps` — the aarch64 syscall peer moved
   SYS_UNLINKAT 35 → 263, so an un-re-vendored peer's sys_unlink would run
   nanosleep. Done at 1.4.3 (`cyrius lib sync --full --relock` + `cyrius deps`).
@@ -126,8 +128,8 @@ This section lists only what 6.6.5 itself changes.
   ops, and since 1.4.3 (when reload started working) `ark rollback` refuses one
   rather than reporting a zero-step success. Needs each op's type / package /
   version / source / from-version in the JSONL record, plus a reload test.
-- [ ] **zugot `marketplace/ark.cyml` is at 0.8.0** — never synced through 1.x.
-  Needs the current release asset's sha256, so it follows the tag.
+- [x] **zugot `marketplace/ark.cyml` was at 0.8.0** — never synced through 1.x. It is at
+  1.5.4 now. Each new version needs the release asset's sha256, so it follows the tag.
 
 ### Found at 1.5.0
 - [x] **The trust set includes expired publisher keys.** Done at 1.5.1, filtering
@@ -152,12 +154,13 @@ This section lists only what 6.6.5 itself changes.
 - [x] **`ark search` / `ark list` still read a failed nous query as "nothing found".**
   1.5.1 fixed `ark update` / `ark upgrade` (they report the failure). Done at
   1.5.2, along with `status` and `info`.
-- [ ] **Upstream, not ark's:**
+- [ ] **Upstream, not ark's** (what is left is agnostik's):
   - ~~nous: the raw `syscall(SYS_STAT, …)` sites in `src/util.cyr` / `src/command.cyr`
     read x86_64 Linux offsets on agnos.~~ Fixed in nous 1.7.5.
   - agnostik 1.12.3+: a failed allocation exits the process with 71 (`_stik_alloc`).
-  - bayan 1.11: JSON parsing costs about 1.5x what it did. No ark bench parses
-    JSON (`pkg_db_load` is unbenched).
+  - ~~bayan 1.11: JSON parsing costs about 1.5x what it did.~~ Faster than before with
+    bayan 1.11.7: a database of 500 packages loads in 11.5 ms, from 26.7 ms at ark 1.5.4
+    (the new bench `db_load_500`).
 
 ### Found at 1.5.2
 - [x] **`ark list` and `ark status` did not count packages ark installed itself.** Both
@@ -183,9 +186,10 @@ This section lists only what 6.6.5 itself changes.
   read** (an ark up to 1.5.1 wrote it 0600).
 - [x] **nous found nothing on agnos, and hid partial scans and failed apt commands.**
   Fixed in nous 1.7.5, which ark now uses.
-- [ ] **Upstream, nous 1.7.5:**
-  - `apt-cache show` exits 100 both for an unknown package and for a broken apt cache,
-    so `ark info` says "not found" for either.
+- [ ] **Upstream, nous** (one left):
+  - ~~`apt-cache show` exits 100 both for an unknown package and for a broken apt cache,
+    so `ark info` says "not found" for either.~~ nous 1.7.6 tells them apart, and ark
+    names the apt command that failed and exits non-zero.
   - `recipe_db_load` skips a recipe it cannot read without saying so (nous roadmap).
 
 ### Found at 1.5.3
@@ -210,16 +214,38 @@ This section lists only what 6.6.5 itself changes.
 - [ ] **Directory modes on agnos.** Its `mkdir` takes no mode and there is no `chmod`, so a directory that
   should be 0700 is 0755. ark warns. Needs a kernel call.
 - [ ] **A package over 2000 MiB.** The file and what it holds are in memory together, each in one block, and the
-  allocator's largest block is 2 GiB. It needs a reader that checks and writes in pieces.
-- [ ] **`apkg_inflate` wraps DEFLATE as a zlib stream**, because the stdlib's sankoch (2.8.9) takes a caller's limit
-  only there. sankoch 2.10.0 has a streaming DEFLATE decoder; use it once cyrius carries one that new. (A
-  `[deps.sankoch]` of ark's own does not work: mela asks for the stdlib's by name, and that one wins.)
-- [ ] **cyrius has no name for agnos's `AO_MODE`** (open's create mode, kernel 1.57.18), so
-  `ark_create_file` spells out the bit.
+  allocator's largest block is 2 GiB. It needs a reader that checks and writes in pieces. ⚠ It has to be released
+  before takumi writes such packages. All the steps are in zugot's roadmap, under "Packages over 2 GB".
+  - Keep the rule that no file reaches its place before every hash is checked. Read the file twice through one open
+    descriptor: first the root hash and the signature, then inflate each file to a temporary name and hash it, and
+    rename them all at the end. Hash the compressed bytes again on the second pass, in case the file changed between.
+  - Nothing outside ark is missing any more: cyrius 6.7.24 carries sankoch 2.10.2, and `apkg_inflate` uses its decoder
+    (`deflate_dec_init_drain`), which gives the output in pieces. What is left is the reader above.
+  - It would help every package: one of 2000 MiB takes 4 GB of memory today.
+- [x] **On agnos, a package with a file over 4,243,456 bytes did not install** ("cannot write"). The kernel's ext2 writer
+  stopped there. agnos 1.57.20 repaired it: on agnos 1.58.2, in QEMU, a package with a file of 13,680,640 bytes installs
+  with the same size, and the filesystem is clean.
+- [ ] **A marketplace download over 100 MiB fails.** The limit is mela's (`RC_DOWNLOAD_MAX_BYTES`), and so is the 300
+  seconds it allows. ark's own limit, 2047 MiB, is never reached. mela has to take both from its caller, and to say why
+  a download failed: today it answers 0 for every reason. Since 1.5.5 ark's message names both limits among the reasons.
+- [x] **`apkg_inflate` wrapped DEFLATE as a zlib stream.** Done at 1.5.5: it uses sankoch's streaming DEFLATE decoder,
+  which cyrius carries since 6.7.24.
+- [x] **cyrius had no name for agnos's create mode** (`AO_MODE`, kernel 1.57.18). Done at 1.5.5: `ark_create_file` calls
+  cyrius's `sys_open_mode`.
+
+### Found at 1.5.5
+- [ ] **A transaction that cannot be logged is not reported.** `txn_log_persist` ignores a write or a flush that failed,
+  so on a full disk the command succeeds and `ark history` misses it. `packages.json` is not affected.
+- [ ] **An upgrade that fails part of the way leaves the package without its files.** ark removes the old version's files
+  before it writes the new ones, and a failure removes those too, while `packages.json` still lists the old version. A
+  full disk does it, or a link that the file system does not take. The repair is to write each new file under a temporary
+  name and to rename them all at the end, which the reader for packages over 2000 MiB needs as well (see "Found at
+  1.5.3").
 
 ### Quality-gate caveats (carried)
-- [ ] Coverage **metric** — `cyrius coverage` is non-actionable; coverage is
-  evidenced by the suite (769 tests + fuzz), not a percentage.
+- [x] Coverage **metric** — `cyrius coverage --exec` counts the functions the suite enters:
+  405 of 464 at 1.5.5, with 1043 assertions. `ark bazaar` never runs in it
+  (`bazaar.cyr` 0/10, `recipe.cyr` 13/32), and CI does not measure it.
 - [ ] End-to-end harness — build `.ark` → install → verify with a stubbed shakti
   (install→verify is covered; build-via-takumi is CI/hardware).
 - [ ] Benchmark trend stability across releases (`cyrius bench tests/ark.bcyr`).
@@ -231,7 +257,8 @@ install wiring, and marketplace update detection already shipped — 1.1.0/1.1.3
   default marketplace (the executor's native-install path needs the `.ark` in
   the cache today).
 - [ ] Verify the artifact against mela's **transparency log** (beyond the
-  trusted-signer check).
+  trusted-signer check). mela 1.6.0 has checkpoints and proofs, but its registry has no
+  address to fetch either from, so this waits for mela.
 - [ ] Typosquatting detection (Levenshtein) on resolution.
 - [ ] **Mirror** support (fall over between configured marketplace mirrors).
 - [ ] **Bazaar install path** (catalog browse done; wire to download + installer).
@@ -253,9 +280,10 @@ execution and the native-source producer chain.
   lands. (ark routes apt through the configurable wrapper; AGNOS owns the shim.)
 - [ ] Plan signing for shakti verification.
 - [ ] On-agnos runtime validation (QEMU + iron) of `.ark` fetch+install
-  (M3 acceptance — *compiling ≠ working*). Blocked for symlink-bearing `.ark` by
-  the absent agnos symlink syscall (filed agnos 1.51.x (a)); scope to
-  symlink-free fixtures until it lands.
+  (M3 acceptance — *compiling ≠ working*). **Install is done in QEMU** (ark 1.5.5 on agnos
+  1.58.2, agnos's `scripts/smoke/ark-install-smoke.sh`): files with their modes, a symlink, an empty
+  file and one of 13 MB, `packages.json`, the log, and a clean `e2fsck`. *Open:* the fetch from a
+  marketplace, and iron.
 
 ### Native, apt-independent package management ("ark v2 sovereignty path")
 **Goal: AGNOS owns its package layer end to end — no dependency on Debian's
@@ -280,9 +308,12 @@ See [ADR 0002](../adr/0002-package-source-model.md).
 ark's remaining share (resolution stays in nous; build in takumi):
 - [ ] **M4 — AGNOS-side update mechanism.** *Host slice shipped (1.1.1–1.1.3):*
   `ark upgrade` is real apply-on-native with apt + marketplace detection.
-  *Open:* the **whole-system atomic image swap** (re-materialize the system
-  image), gated on an agnos/gnoboot boot-slot or atomic-image-swap primitive
-  (absent — filed agnos 1.51.x (b)); A/B-slot-vs-in-place is an open design call.
+  *Open, and no longer blocked:* **install a kernel.** agnos has `boot_kernel` (#116, kernel 1.57.20), cyrius
+  wraps it as `sys_boot_kernel(op, fd)` (6.7.23), and gnoboot 0.10.0 tries a new kernel once and keeps
+  the old one. ark does not call it yet; gnoboot's roadmap waits for that.
+  *Open, and blocked:* the **whole-system atomic image swap** (re-materialize the system
+  image). There is a way to swap the kernel and none for the root filesystem;
+  A/B-slot-vs-in-place is an open design call.
 - [ ] **Native-source update detection** — plugs into the same `avail_fn` seam
   (1.1.3) once nous ships the `SOURCE_NATIVE` index.
 - [ ] **Downgrade-on-rollback** for upgrades (vs the current remove) — the

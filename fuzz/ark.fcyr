@@ -146,4 +146,4 @@ fn fuzz_main() {
 }
 
 var r = fuzz_main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

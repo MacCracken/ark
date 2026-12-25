@@ -13,7 +13,7 @@ signed by a key in the trust set. The check was in that command alone:
 1. The download went straight to `<cache_dir>/<name>-<version>.ark`, the name under which the cache is
    read.
 2. If the signer was not trusted, ark refused to install the package and left the file there.
-3. A resolved plan (`ark install <name> --apply`, `ark upgrade --apply`, a rollback) installs from the same
+3. A resolved plan (`ark install <name> --apply`, `ark upgrade --apply`) installs from the same
    path. It checked the signer only if `require_signed` was on, and that is off by default.
 
 So ark refused a package and then installed the same file when asked for it by name. Reproduced with ark
@@ -99,8 +99,8 @@ because somebody who may write to `/var/cache/agnos/ark` put it there. That is r
 
 ## Consequences
 
-- A marketplace package whose signer is no longer trusted stops installing from the cache too. That
-  includes putting one back with a rollback.
+- A marketplace package whose signer is no longer trusted stops installing from the cache too. A
+  rollback will be held to that too, once `ark rollback` can reverse anything (roadmap).
 - **A cache that ark 1.5.2 or earlier wrote to may hold a refused package.** A marketplace step will not
   install it, but a native system step of the same name and version would. Emptying the cache once removes
   the doubt.

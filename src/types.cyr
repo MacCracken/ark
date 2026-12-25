@@ -16,7 +16,7 @@
 # Constants
 # =========================================================================
 
-var ARK_VERSION_STR = "1.5.4";
+var ARK_VERSION_STR = "1.5.5";
 
 var DEFAULT_TRANSACTION_LOG_PATH = "/var/lib/agnos/ark/transaction.log";
 var DEFAULT_PACKAGE_DB_PATH = "/var/lib/agnos/ark/packages.json";
@@ -251,7 +251,7 @@ fn install_plan_new() {
 var ARES_SZ = 40;
 
 fn ares_success(p) { return load64(p); }
-fn ares_message(p) { return load64(p + 8); }
+fn ares_message(p): Str { return load64(p + 8); }
 fn ares_packages(p) { return load64(p + 16); }
 fn ares_source(p) { return load64(p + 24); }
 fn ares_notes(p) { return load64(p + 32); }

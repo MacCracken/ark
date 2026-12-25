@@ -23,7 +23,7 @@ All AGNOS users (installs packages). Ark is the primary interface for package in
 
 0. Read roadmap, CHANGELOG, and open issues — know what was intended before auditing what was built
 1. Test + benchmark sweep of existing code
-2. Cleanliness check: `cyrius fmt src/main.cyr --check`, `cyrius lint src/main.cyr`, `cyrius vet src/main.cyr`, `cyrius deny src/main.cyr`, `cyrius doc src/main.cyr --check` (or `cyrius audit` for the full fmt/lint/docs/tests/bench sweep)
+2. Cleanliness check: `cyrius fmt --check src/*.cyr tests/*.*cyr fuzz/*.fcyr`, `cyrius lint src/*.cyr`, `cyrius vet src/main.cyr`, `cyrius deny src/main.cyr`, `cyrius doc src/*.cyr --check` (it lists the undocumented functions; the count may not grow, see the roadmap) (or `cyrius audit` for the full fmt/lint/docs/tests/bench sweep)
 3. Get baseline benchmarks (`cyrius bench tests/ark.bcyr`)
 4. Internal deep review — gaps, optimizations, security, logging/errors, docs
 5. External research — domain completeness, missing capabilities, best practices, world-class accuracy
@@ -36,7 +36,7 @@ All AGNOS users (installs packages). Ark is the primary interface for package in
 ### Work Loop / Working Loop (continuous)
 
 1. Work phase — new features, roadmap items, bug fixes
-2. Cleanliness check: `cyrius fmt src/main.cyr --check`, `cyrius lint src/main.cyr`, `cyrius vet src/main.cyr`, `cyrius deny src/main.cyr`, `cyrius doc src/main.cyr --check` (or `cyrius audit` for the full fmt/lint/docs/tests/bench sweep)
+2. Cleanliness check: `cyrius fmt --check src/*.cyr tests/*.*cyr fuzz/*.fcyr`, `cyrius lint src/*.cyr`, `cyrius vet src/main.cyr`, `cyrius deny src/main.cyr`, `cyrius doc src/*.cyr --check` (it lists the undocumented functions; the count may not grow, see the roadmap) (or `cyrius audit` for the full fmt/lint/docs/tests/bench sweep)
 3. Test + benchmark additions for new code
 4. Run benchmarks (`cyrius bench tests/ark.bcyr`)
 5. Internal review — performance, memory, security, throughput, correctness

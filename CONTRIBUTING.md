@@ -19,21 +19,20 @@ benchmark tooling is all the `cyrius` CLI.
    6.6.2. The file is removed and the number is not restated here, because a fresh stamp in an
    unchecked place only restarts the clock. Dependencies (sigil, nous, mela, agnostik, sandhi)
    resolve automatically from `cyrius.cyml` / `cyrius.lock` as `dist/*.cyr`
-   bundles; you do **not** need to clone them. The `path = "../<dep>"` entries in
-   the manifest are optional local-dev overrides.
+   bundles; you do **not** need to clone them.
 
 3. Build and run the test suite:
    ```bash
-   cyrius build -D ARK_MAIN src/main.cyr build/ark            # host build
-   cyrius build -D ARK_MAIN --agnos src/main.cyr build/ark    # AGNOS cross-build
+   cyrius build src/main.cyr build/ark                  # host build
+   cyrius build --agnos src/main.cyr build/ark-agnos    # AGNOS cross-build
    cyrius test tests/ark.tcyr
    ```
 
 4. Run the cleanliness checks (or `cyrius audit` for the full project sweep —
    fmt/lint/docs/tests/bench):
    ```bash
-   cyrius fmt src/main.cyr --check
-   cyrius lint src/main.cyr
+   cyrius fmt --check src/*.cyr tests/*.*cyr fuzz/*.fcyr
+   cyrius lint src/*.cyr
    cyrius vet src/main.cyr
    cyrius deny src/main.cyr
    ```

@@ -29,8 +29,11 @@ jobs:
           # redirect then demanded another.
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded first, then run: piped into sh, a failed download is an empty script,
+          # and the step passes without a toolchain.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -73,6 +76,8 @@ jobs:
           cp tests/fixtures/sample-signed.ark "$mkt/srv/v1/packages/myapp/2.1.0/download"
           echo '{"name":"myapp","version":"2.0.0","description":"d","category":"Utility",' \
             '"publisher":{"name":"p","key_id":"k"}}' > "$mkt/srv/v1/packages/myapp/latest"
+          mkdir -p "$mkt/srv/v1/packages/badapp"
+          printf '{"name":"badapp","version":"2.0.0","description":"caf\351"}\n' > "$mkt/srv/v1/packages/badapp/latest"
           printf '[ark]\ncache_dir = "%s/cache"\n' "$mkt" > "$mkt/ark.toml"
           python3 -m http.server 8111 --bind 127.0.0.1 --directory "$mkt/srv" > "$mkt/log" 2>&1 &
           sleep 2
@@ -83,6 +88,11 @@ jobs:
             --marketplace http://127.0.0.1:8111 --root "$root" > "$mkt/latest" 2>&1 || true
           cat "$mkt/latest"
           grep -q 'myapp 2.1.0 is installed, and the marketplace says the latest is 2.0.0' "$mkt/latest"
+          # An answer that is not UTF-8 is called damaged, not "offline or unknown package".
+          if ARK_CONFIG="$mkt/ark.toml" ./build/ark --no-color install badapp \
+            --marketplace http://127.0.0.1:8111 --root "$root" > "$mkt/bad" 2>&1; then exit 1; fi
+          cat "$mkt/bad"
+          grep -q "could not resolve latest version: the marketplace's answer is damaged: invalid UTF-8" "$mkt/bad"
           kill $!
           grep -q 'download HTTP/1.* 200' "$mkt/log"
           test -z "$(ls -A "$mkt/cache")"

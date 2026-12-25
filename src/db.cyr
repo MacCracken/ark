@@ -10,7 +10,7 @@
 var PDBE_SZ = 128;
 
 fn pdbe_name(p) { return load64(p); }
-fn pdbe_version(p) { return load64(p + 8); }
+fn pdbe_version(p): Str { return load64(p + 8); }
 fn pdbe_source(p) { return load64(p + 16); }
 fn pdbe_installed_at(p) { return load64(p + 24); }
 fn pdbe_set_installed_at(p, v) { store64(p + 24, v); }
@@ -182,6 +182,75 @@ var DB_SCHEMA_VERSION = 3;
 #     persists pins + owned files + per-file hashes + provenance. Older v1/v2
 #     files load with defaults for any missing field (load guards absent keys).
 
+# A file name is bytes, and ark writes the bytes of one that is not UTF-8 as they are. JSON
+# is UTF-8, and bayan refuses a text that is not (1.11.2), so one such name would make the
+# whole database unreadable, and such a $USER its line of the transaction log.
+# ark_json_utf8 is the same text in UTF-8: every byte b that is not part of a character
+# becomes the escape of NUL and the character U+00b. ark_json_bytes gives b back in a
+# parsed string. No name in the database holds a NUL.
+fn ark_json_utf8(s): Str {
+    var d = str_data(s);
+    var n = str_len(s);
+    var out = alloc(n * 8 + 1);
+    if (out == 0) { return s; }
+    var cp[8];
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        var w = unicode_decode_utf8(d, i, n, &cp);
+        if (w > 0) {
+            memcpy(out + o, d + i, w);
+            o = o + w;
+            i = i + w;
+        } else {
+            var b = load8(d + i);
+            memcpy(out + o, "\\u0000", 6);
+            store8(out + o + 6, 192 | (b >> 6));
+            store8(out + o + 7, 128 | (b & 63));
+            o = o + 8;
+            i = i + 1;
+        }
+    }
+    store8(out + o, 0);
+    return str_new(out, o);
+}
+
+fn ark_json_bytes(s): Str {
+    var d = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n && load8(d + i) != 0) { i = i + 1; }
+    if (i == n) { return s; }
+    var out = alloc(n + 1);
+    if (out == 0) { return s; }
+    var o = 0;
+    i = 0;
+    while (i < n) {
+        var c = load8(d + i);
+        if (c == 0 && i + 2 < n && (load8(d + i + 1) & 254) == 194) {
+            c = ((load8(d + i + 1) & 3) << 6) | (load8(d + i + 2) & 63);
+            i = i + 2;
+        }
+        store8(out + o, c);
+        o = o + 1;
+        i = i + 1;
+    }
+    store8(out + o, 0);
+    return str_new(out, o);
+}
+
+# The JSON tree of a text ark wrote, or 0. Its strings go through ark_json_bytes.
+# The call is bayan's explicit buf+len form: bayan_json_v_parse takes a Str and lost its
+# length here in cyrius 6.3.5 (it answered 0 for every document).
+fn ark_json_parse(s) {
+    var root = bayan_json_v_parse_buf(str_data(s), str_len(s));
+    if (root == 0 && unicode_utf8_valid(str_data(s), str_len(s)) == 0) {
+        s = ark_json_utf8(s);
+        root = bayan_json_v_parse_buf(str_data(s), str_len(s));
+    }
+    return root;
+}
+
 # DOM-value field readers (return a default when the key is absent or wrong-typed).
 # NOTE: keys MUST be raw cstr literals — bayan_json_v_obj_get_by_cstr does strlen/memeq on
 # a char*, so a str_from() key silently returns 0.
@@ -195,7 +264,7 @@ fn pdb_v_str_or(obj, key, dflt) {
     var v = bayan_json_v_obj_get_by_cstr(obj, key);
     if (v == 0) { return dflt; }
     if (bayan_json_v_is_str(v) == 0) { return dflt; }
-    return bayan_json_v_str(v);
+    return ark_json_bytes(bayan_json_v_str(v));
 }
 
 # Reconstruct a PackageDbEntry from its parsed JSON object node.
@@ -220,7 +289,7 @@ fn pdb_entry_from_json(name, e) {
             var fj = 0;
             while (fj < fl) {
                 var fv = bayan_json_v_arr_get(farr, fj);
-                if (bayan_json_v_is_str(fv) == 1) { vec_push(pdbe_files(entry), bayan_json_v_str(fv)); }
+                if (bayan_json_v_is_str(fv) == 1) { vec_push(pdbe_files(entry), ark_json_bytes(bayan_json_v_str(fv))); }
                 fj = fj + 1;
             }
         }
@@ -232,7 +301,7 @@ fn pdb_entry_from_json(name, e) {
             var fcn = bayan_json_v_obj_len(fco);
             var fk = 0;
             while (fk < fcn) {
-                var fpath = bayan_json_v_obj_key(fco, fk);
+                var fpath = ark_json_bytes(bayan_json_v_obj_key(fco, fk));
                 var fhv = bayan_json_v_obj_val(fco, fk);
                 if (bayan_json_v_is_str(fhv) == 1) { pdbe_set_file_hash(entry, fpath, bayan_json_v_str(fhv)); }
                 fk = fk + 1;
@@ -271,13 +340,7 @@ fn pkg_db_load(path) {
         return p;
     }
     var content = str_new(buf, bytes);
-    # Parse with the DOM value parser, invoked the only way that works in cyrius
-    # 6.3.5: the explicit buf+len entry. json_v_parse(Str) mis-dispatches via the
-    # _str overload routing (drops the len, reads 0, returns 0) — see mela.cyr.
-    # ⚠ Renamed from `bayan_json_v_parse_str` in bayan's own 6.6 value-form migration:
-    # the explicit buf+len variant is `_buf`, not `_str`. ark sat on cyrius 6.3.38 so the
-    # call had gone stale and the build would not link.
-    var root = bayan_json_v_parse_buf(str_data(content), str_len(content));
+    var root = ark_json_parse(content);
     if (root == 0) {
         # A non-empty file that won't parse is corrupt — don't let a save clobber it.
         pdb_set_loaded_ok(p, 0);
@@ -290,7 +353,7 @@ fn pkg_db_load(path) {
     var n = bayan_json_v_obj_len(pkgs);
     var i = 0;
     while (i < n) {
-        var name = bayan_json_v_obj_key(pkgs, i);
+        var name = ark_json_bytes(bayan_json_v_obj_key(pkgs, i));
         var e = bayan_json_v_obj_val(pkgs, i);
         if (bayan_json_v_is_obj(e) == 1) {
             map_set(pdb_map(p), str_data(name), pdb_entry_from_json(name, e));
@@ -444,11 +507,17 @@ fn pkg_db_save(db) {
     # cross-build resolves the right Sys numbers / ABIs (M3).
     var fd = file_open(tmp_cstr, O_WRONLY | O_CREAT | O_EXCL, 420);
     if (fd < 0) { return 0; }
-    file_write(fd, str_data(json), str_len(json));
-    ark_fsync(fd);
-    file_close(fd);
-    ark_rename(tmp_cstr, str_data(pdb_path(db)));
-    return 1;
+    # Only a file that is known to be whole takes the old one's place. A full disk
+    # otherwise replaces the record of every package with the part that fitted.
+    var ok = 1;
+    if (ark_write_full(fd, str_data(json), str_len(json)) != str_len(json)) { ok = 0; }
+    if (ark_fsync(fd) < 0) { ok = 0; }
+    if (file_close(fd) < 0) { ok = 0; }
+    if (ok == 1) {
+        if (ark_rename(tmp_cstr, str_data(pdb_path(db))) != 0) { ok = 0; }
+    }
+    if (ok == 0) { ark_unlink(tmp_cstr); }
+    return ok;
 }
 
 fn pkg_db_register(db, entry) {

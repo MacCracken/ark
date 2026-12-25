@@ -50,9 +50,7 @@ fn ark_marketplace_install(mgr, base_url, cache_dir, name, version, install_root
         var client = registry_client_new(base_url, cache_dir);
         var n = mela_fetch_artifact(client, name, version, str_from(from));
         if (n <= 0) {
-            return ark_result_new(0,
-              str_from("ark: marketplace download failed (offline or server unavailable)"),
-              vec_new(), SOURCE_MARKETPLACE);
+            return ark_result_new(0, ark_download_failed_msg(), vec_new(), SOURCE_MARKETPLACE);
         }
     }
     var iroot = "";
@@ -60,6 +58,18 @@ fn ark_marketplace_install(mgr, base_url, cache_dir, name, version, install_root
         if (str_len(install_root) > 0) { iroot = str_data(install_root); }
     }
     return ark_marketplace_install_file(mgr, from, cpath, iroot, max_len, name, version);
+}
+
+# mela's download answers 0 and nothing more, so all of its reasons are named, with the
+# limits it sets itself: ark's own (ARK_MAX_FILE) is higher and is not reached.
+fn ark_download_failed_msg() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: marketplace download failed: no connection, no such package or version, more than ");
+    str_builder_add_int(sb, RC_DOWNLOAD_MAX_BYTES / 1048576);
+    str_builder_add_cstr(sb, " MiB or ");
+    str_builder_add_int(sb, DOWNLOAD_TIMEOUT_SECS);
+    str_builder_add_cstr(sb, " seconds, or a cache that cannot be written");
+    return str_builder_build(sb);
 }
 
 # Where a download goes until it is checked: the cache path and this process's id, so
@@ -96,13 +106,33 @@ fn ark_marketplace_install_file(mgr, from, cpath, install_root, max_len, name, v
 
 # Resolve a package's "latest" concrete version from the mela manifest endpoint
 # ({base}/v1/packages/{name}/latest), composing mela's primitives the way
-# rc_check_updates does. Returns the version Str, or 0 (offline / unknown).
-fn ark_marketplace_resolve_latest(base_url, name) {
+# rc_check_updates does. Returns the version Str, or 0. `*why` is then what is wrong
+# with the answer (Str), or 0 when there was none (offline / unknown).
+fn ark_marketplace_resolve_latest(base_url, name, why): Str {
+    store64(why, 0);
     var resp = _rc_http_get(build_latest_url(base_url, name));
     if (resp == 0) { return 0; }
-    var man = manifest_from_json(resp);
-    if (man == 0) { return 0; }
-    return man_version(man);
+    return ark_latest_read(resp, why);
+}
+
+# The version in `answer`, the text a marketplace sent for a package's latest version,
+# or 0 with the reason at `*why`. mela's decoder says only that it failed. It has just
+# parsed the text, so bayan's last error is about it, and is "" for a text that is JSON.
+fn ark_latest_read(answer, why): Str {
+    var man = manifest_from_json(answer);
+    if (man != 0) { return man_version(man); }
+    var err = bayan_json_last_error();
+    var sb = str_builder_new();
+    if (load8(err) == 0) {
+        str_builder_add_cstr(sb, "the marketplace's answer is not a package manifest");
+    } else {
+        str_builder_add_cstr(sb, "the marketplace's answer is damaged: ");
+        str_builder_add_cstr(sb, err);
+        str_builder_add_cstr(sb, " at byte ");
+        str_builder_add_int(sb, bayan_json_last_error_pos());
+    }
+    store64(why, str_builder_build(sb));
+    return 0;
 }
 
 # 1 when version `a` is older than `b`, for a package from `src`. The order is the one
@@ -163,7 +193,8 @@ var ARK_AVAIL_MKT_URL = 0;
 fn ark_avail_lookup(name, source) {
     if (ARK_AVAIL_MKT_URL == 0) { return 0; }
     if (source == SOURCE_MARKETPLACE || source == SOURCE_COMMUNITY) {
-        return ark_marketplace_resolve_latest(ARK_AVAIL_MKT_URL, name);
+        var why[8];
+        return ark_marketplace_resolve_latest(ARK_AVAIL_MKT_URL, name, &why);
     }
     return 0;
 }
@@ -196,11 +227,13 @@ fn ark_marketplace_install_arg(mgr, url, pkg_arg, root) {
             return ark_result_new(0, str_from("ark: invalid marketplace package name"),
               vec_new(), SOURCE_MARKETPLACE);
         }
-        version = ark_marketplace_resolve_latest(url, name);
+        var why[8];
+        version = ark_marketplace_resolve_latest(url, name, &why);
         if (version == 0) {
-            return ark_result_new(0,
-              str_from("ark: could not resolve latest version (offline or unknown package)"),
-              vec_new(), SOURCE_MARKETPLACE);
+            var msg = load64(&why);
+            if (msg != 0) { msg = ark_failed_msg("ark: could not resolve latest version: ", msg); }
+            else { msg = str_from("ark: could not resolve latest version (offline or unknown package)"); }
+            return ark_result_new(0, msg, vec_new(), SOURCE_MARKETPLACE);
         }
         var no = ark_latest_refusal(mgr, name, version);
         if (no != 0) { return ark_result_new(0, no, vec_new(), SOURCE_MARKETPLACE); }

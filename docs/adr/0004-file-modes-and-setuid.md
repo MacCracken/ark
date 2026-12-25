@@ -75,7 +75,7 @@ A package in a format newer than v2 is refused with a message that names the ver
 
 ### agnos
 
-- **Files:** agnos has no `chmod`, but `open` takes a create mode since kernel 1.57.18 (`AO_MODE`).
+- **Files:** agnos has no `chmod`, but `open` takes a create mode since kernel 1.57.18 (`sys_open_mode`).
   ark passes the mode there. On an older kernel the read-back finds 0644 and ark warns.
 - **Directories:** agnos's `mkdir` takes no mode, so every directory is 0755, and ark warns about one
   that should differ.

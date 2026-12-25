@@ -24,9 +24,8 @@
 #   DATA:         u64 uncompressed_len | u64 compressed_len | deflate bytes
 #   TRAILER:      32B root_hash | u8 has_sig | [32B pubkey | 64B signature]
 #
-# Manifest TOML escaping is symmetric: takumi escapes (\, ", \n, \t, \r);
-# bayan delimits escaped strings but does NOT un-escape, so we un-escape
-# here (mirrors takumi's reader; verified against bayan 2.3.1).
+# takumi escapes the manifest's strings (\, ", \n, \t, \r), and bayan un-escapes
+# them as it parses.
 # =========================================================================
 
 # --- format constants (mirror takumi's ArkFmt) -----------------------
@@ -57,6 +56,12 @@ fn apkg_u8(buf, off) { return load8(buf + off) & 0xFF; }
 fn apkg_u16(buf, off) { return apkg_u8(buf, off) | (apkg_u8(buf, off + 1) << 8); }
 fn apkg_u32(buf, off) { return apkg_u16(buf, off) | (apkg_u16(buf, off + 2) << 16); }
 fn apkg_u64(buf, off) { return apkg_u32(buf, off) | (apkg_u32(buf, off + 4) << 32); }
+
+# The `n` bytes at `p` as a fresh cstr, or 0 when one of them is a NUL.
+fn apkg_text(p, n) {
+    if (memchr(p, 0, n) >= 0) { return 0; }
+    return str_cstr_from_buf(p, n);
+}
 
 # --- manifest model (13 fields, field order == takumi's writer) -------
 # name(0) version(8) release(16) description(24) arch(32) size_installed(40)
@@ -115,8 +120,9 @@ fn apkg_add_mode(sb, mode) {
 # --- file-entry model -------------------------------------------------
 # path(0) sha_hex(8) size(16) file_type(24) symlink_target(32)
 # data_offset(40) mode(48)  => 56 bytes. data_offset is the byte offset of this
-# entry's payload within the inflated data block. mode is the permission bits,
-# or -1 when the package records none (v1).
+# entry's payload within the inflated data block. The payloads lie there in index
+# order with no gaps, and ark_pkg_read refuses an offset that says otherwise. mode is
+# the permission bits, or -1 when the package records none (v1).
 fn apkg_afe_path(e) { return load64(e); }
 fn apkg_afe_sha256(e) { return load64(e + 8); }
 fn apkg_afe_size(e) { return load64(e + 16); }
@@ -178,37 +184,6 @@ fn apkg_new(manifest, sig_hex, entries, data_hash, data, data_len, pubkey, forma
     return p;
 }
 
-# --- manifest TOML un-escape (reverse takumi's escaping) --------------
-# Returns a fresh NUL-terminated cstr.
-fn apkg_unescape_bytes(data, n) {
-    var buf = alloc(n + 1);
-    var o = 0;
-    var i = 0;
-    while (i < n) {
-        var c = load8(data + i) & 0xFF;
-        if (c == 92) {
-            if (i + 1 < n) {
-                var d = load8(data + i + 1) & 0xFF;
-                if (d == 92) { store8(buf + o, 92); o = o + 1; i = i + 2; }
-                else { if (d == 34) { store8(buf + o, 34); o = o + 1; i = i + 2; }
-                    else { if (d == 110) { store8(buf + o, 10); o = o + 1; i = i + 2; }
-                        else { if (d == 116) { store8(buf + o, 9); o = o + 1; i = i + 2; }
-                            else { if (d == 114) { store8(buf + o, 13); o = o + 1; i = i + 2; }
-                                else { store8(buf + o, c); o = o + 1; i = i + 1; } } } } }
-            } else {
-                store8(buf + o, c); o = o + 1; i = i + 1;
-            }
-        } else {
-            store8(buf + o, c); o = o + 1; i = i + 1;
-        }
-    }
-    store8(buf + o, 0);
-    return buf;
-}
-
-fn apkg_unescape_str(s) { return apkg_unescape_bytes(str_data(s), str_len(s)); }
-fn apkg_unescape_cstr(c) { return apkg_unescape_bytes(c, strlen(c)); }
-
 # --- manifest parsing -------------------------------------------------
 fn apkg_find_section(sections, name) {
     var i = 0;
@@ -223,62 +198,70 @@ fn apkg_find_section(sections, name) {
     return 0;
 }
 
-fn apkg_get_str(pairs, key) {
-    var s = bayan_toml_get_by_cstr(pairs, key);
-    if (s == 0) { return 0; }
-    return apkg_unescape_str(s);
+# 1 if `s` holds a NUL. A cstring ends there, so what follows would be lost, and a
+# check would see a shorter name than the one the package gives.
+fn apkg_has_nul(s) {
+    if (memchr(str_data(s), 0, str_len(s)) >= 0) { return 1; }
+    return 0;
 }
 
-fn apkg_get_int(pairs, key, fallback) {
+# Store the text at `key` at `*at` as a fresh cstr, 0 when the key is absent. Returns
+# 1, or 0 when it holds a NUL.
+fn apkg_man_str(pairs, key, at) {
+    store64(at, 0);
+    var s = bayan_toml_get_by_cstr(pairs, key);
+    if (s == 0) { return 1; }
+    if (apkg_has_nul(s) == 1) { return 0; }
+    store64(at, str_cstr(s));
+    return 1;
+}
+
+# The number at `key`, or `fallback` when it is absent or below 0.
+fn apkg_man_uint(pairs, key, fallback) {
     var s = bayan_toml_get_by_cstr(pairs, key);
     if (s == 0) { return fallback; }
-    return str_to_int(s);
+    var v = str_to_int(s);
+    if (v < 0) { return fallback; }
+    return v;
 }
 
-# Parse an inline array of basic strings into a vec of cstr (un-escaped).
-fn apkg_parse_array(arr_str) {
+# Store the list at `key` at `*at` as a vec of fresh cstrs, empty when the key is
+# absent. Returns 1, or 0 when it is not an array of strings or one holds a NUL.
+fn apkg_man_list(pairs, key, at) {
     var out = vec_new();
-    if (arr_str == 0) { return out; }
-    var data = str_data(arr_str);
-    var len = str_len(arr_str);
-    var pos = 0;
-    while (pos < len) {
-        if (load8(data + pos) == 34) {
-            pos = pos + 1;
-            var start = pos;
-            while (pos < len) {
-                if (load8(data + pos) == 34) { break; }
-                pos = pos + 1;
-            }
-            var slen = pos - start;
-            vec_push(out, apkg_unescape_bytes(data + start, slen));
-            pos = pos + 1;
-        } else {
-            pos = pos + 1;
-        }
+    store64(at, out);
+    var pair = bayan_toml_get_pair_by_cstr(pairs, key);
+    if (pair == 0) { return 1; }
+    if (bayan_toml_pair_is_array(pair) == false) { return 0; }
+    var names = vec_new();
+    if (ark_toml_strings(bayan_toml_pair_value(pair), names) == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(names)) {
+        if (apkg_has_nul(vec_get(names, i)) == 1) { return 0; }
+        vec_push(out, str_cstr(vec_get(names, i)));
+        i = i + 1;
     }
-    return out;
+    return 1;
 }
 
-fn apkg_get_arr(pairs, key) {
-    return apkg_parse_array(bayan_toml_get_by_cstr(pairs, key));
-}
-
+# The manifest model of a [[manifest]] table, or 0 when a field cannot be kept as it
+# was written. takumi writes no such table, and its reader refuses one too.
 fn apkg_man_from_pairs(pairs) {
     var m = alloc(104);
-    store64(m, apkg_get_str(pairs, "name"));
-    store64(m + 8, apkg_get_str(pairs, "version"));
-    store64(m + 16, apkg_get_int(pairs, "release", 1));
-    store64(m + 24, apkg_get_str(pairs, "description"));
-    store64(m + 32, apkg_get_str(pairs, "arch"));
-    store64(m + 40, apkg_get_int(pairs, "size_installed", 0));
-    store64(m + 48, apkg_get_int(pairs, "build_date", 0));
-    store64(m + 56, apkg_get_str(pairs, "builder"));
-    store64(m + 64, apkg_get_str(pairs, "source_url"));
-    store64(m + 72, apkg_get_str(pairs, "source_hash"));
-    store64(m + 80, apkg_get_str(pairs, "license"));
-    store64(m + 88, apkg_get_arr(pairs, "groups"));
-    store64(m + 96, apkg_get_arr(pairs, "depends"));
+    var ok = apkg_man_str(pairs, "name", m);
+    ok = ok & apkg_man_str(pairs, "version", m + 8);
+    store64(m + 16, apkg_man_uint(pairs, "release", 1));
+    ok = ok & apkg_man_str(pairs, "description", m + 24);
+    ok = ok & apkg_man_str(pairs, "arch", m + 32);
+    store64(m + 40, apkg_man_uint(pairs, "size_installed", 0));
+    store64(m + 48, apkg_man_uint(pairs, "build_date", 0));
+    ok = ok & apkg_man_str(pairs, "builder", m + 56);
+    ok = ok & apkg_man_str(pairs, "source_url", m + 64);
+    ok = ok & apkg_man_str(pairs, "source_hash", m + 72);
+    ok = ok & apkg_man_str(pairs, "license", m + 80);
+    ok = ok & apkg_man_list(pairs, "groups", m + 88);
+    ok = ok & apkg_man_list(pairs, "depends", m + 96);
+    if (ok == 0) { return 0; }
     return m;
 }
 
@@ -306,34 +289,31 @@ fn apkg_v2_header_ok(buf) {
 }
 
 # Inflate the raw DEFLATE stream at `src` into exactly `dst_len` bytes at `dst`.
-# Returns 1, or 0 if the stream is damaged or is not that long.
-#
-# deflate_decompress would do it in one call, but it stops at 16 MiB of output
+# Returns 1, or 0 if the stream is damaged, is not that long, or ends before `src`
+# does. deflate_decompress would do it in one call, but it stops at 16 MiB of output
 # whatever `dst` holds: sankoch's guard for callers with no limit of their own. Ours
-# is `dst_len`, checked against ARK_MAX_DATA. sankoch takes a caller's limit for zlib
-# streams, and a zlib stream (RFC 1950) is DEFLATE between a 2-byte header and the
-# Adler-32 of the output, so this feeds it one. The checksum is ours and proves
-# nothing; the package's SHA-256 hashes do that.
+# is `dst_len`, checked against ARK_MAX_DATA. takumi's reader has the same loop.
 fn apkg_inflate(src, src_len, dst, dst_len) {
-    var ctx = zlib_dec_init_output_capped(dst, dst_len, dst_len);
+    var ctx = deflate_dec_init_drain(0);
     if (ctx == 0) { return 0; }
-    var ok = 0;
-    var edge[8];
-    store8(&edge, 0x78);
-    store8(&edge + 1, 0x01);
-    if (zlib_dec_write(ctx, &edge, 2) == 2) {
-        if (zlib_dec_write(ctx, src, src_len) == src_len) {
-            var sum = adler32(dst, dst_len);
-            store8(&edge, sum >> 24);
-            store8(&edge + 1, sum >> 16);
-            store8(&edge + 2, sum >> 8);
-            store8(&edge + 3, sum);
-            if (zlib_dec_write(ctx, &edge, 4) == 4) { ok = 1; }
+    var fed = 0;
+    var got = 0;
+    var more = 1;
+    while (more == 1) {
+        var took = deflate_dec_write(ctx, src + fed, src_len - fed);
+        if (took < 0) { more = 0; } else {
+            fed = fed + took;
+            var n = deflate_dec_drain(ctx, dst + got, dst_len - got);
+            got = got + n;
+            # Nothing taken and nothing given: the stream ended, stopped short, or
+            # holds more than dst_len. finish tells which.
+            if (took == 0 && n == 0) { more = 0; }
         }
     }
     # Always: it is what ends the stream and lets the decoder go.
-    if (zlib_dec_finish(ctx) != dst_len) { return 0; }
-    return ok;
+    if (deflate_dec_finish(ctx) != dst_len) { return 0; }
+    if (fed != src_len) { return 0; }
+    return 1;
 }
 
 # Store the reason a package was not read (a cstr) as a Str at `*why`, if the caller
@@ -415,6 +395,7 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
     var pairs = apkg_find_section(sections, "manifest");
     if (pairs == 0) { return 0; }
     var manifest = apkg_man_from_pairs(pairs);
+    if (manifest == 0) { return 0; }
 
     # File index.
     if (off + 4 > r) { return 0; }
@@ -426,19 +407,20 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
         if (off + 6 > r) { return 0; }
         var ft = apkg_u8(buf, off); off = off + 1;
         var eflags = apkg_u8(buf, off); off = off + 1;
+        # The installer would write a type it does not know as a file, and the hash
+        # check below leaves it out.
+        if (ft > ARK_FT_CONFIG) { return 0; }
         var mode = 0 - 1;
         if (ver == ARK_FORMAT_VERSION) {
             if (off + 6 > r) { return 0; }       # mode + path_len
             mode = apkg_u16(buf, off); off = off + 2;
-            if (ft > ARK_FT_CONFIG) { return 0; }
             if ((eflags | 3) != 3) { return 0; }
             if (apkg_mode_ok(ft, mode) == 0) { return 0; }
         }
         var plen = apkg_u32(buf, off); off = off + 4;
         if (off + plen > r) { return 0; }
-        var path = alloc(plen + 1);
-        memcpy(path, buf + off, plen);
-        store8(path + plen, 0);
+        var path = apkg_text(buf + off, plen);
+        if (path == 0) { return 0; }
         off = off + plen;
         if (off + 8 > r) { return 0; }
         var size = apkg_u64(buf, off); off = off + 8;
@@ -453,10 +435,13 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
             if (off + 4 > r) { return 0; }
             var tlen = apkg_u32(buf, off); off = off + 4;
             if (off + tlen > r) { return 0; }
-            target = alloc(tlen + 1);
-            memcpy(target, buf + off, tlen);
-            store8(target + tlen, 0);
+            target = apkg_text(buf + off, tlen);
             off = off + tlen;
+        }
+        # Nothing can link to an empty name. The installer would find that out only after an
+        # upgrade had removed the old version's files.
+        if (ft == ARK_FT_SYMLINK) {
+            if (target == 0 || load8(target) == 0) { return 0; }
         }
         if (off + 8 > r) { return 0; }
         var doff = apkg_u64(buf, off); off = off + 8;
@@ -464,17 +449,19 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
         i = i + 1;
     }
 
-    # Data block: inflate. Bound the declared sizes before allocating, both
-    # against the file (compressed bytes must fit in `r`) and against the
-    # decompression-bomb cap (`u_len`).
+    # Data block: inflate. Check the declared sizes before allocating: `c_len` against
+    # the file and `u_len` against the decompression-bomb cap. The block ends where the
+    # trailer begins, and one that is stored or empty is as long as what it holds.
     if (off + 16 > r) { return 0; }
     var u_len = apkg_u64(buf, off); off = off + 8;
     var c_len = apkg_u64(buf, off); off = off + 8;
-    if (c_len < 0 || c_len > r) { return 0; }
-    if (off + c_len > r) { return 0; }
+    if (c_len != r - off) { return 0; }
     if (u_len < 0) { return 0; }
     if (u_len > ARK_MAX_DATA) {
         return apkg_unread(why, "ark: the package holds more than 2000 MiB of files, the most this ark installs");
+    }
+    if (compressed == 0 || u_len == 0) {
+        if (c_len != u_len) { return 0; }
     }
     var data = 0;
     if (u_len > 0) {
@@ -482,10 +469,7 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
         if (data == 0) { return apkg_unread(why, "ark: not enough memory to unpack the package"); }
         if (compressed != 0) {
             if (apkg_inflate(buf + off, c_len, data, u_len) != 1) { return 0; }
-        } else {
-            if (off + u_len > r) { return 0; }
-            memcpy(data, buf + off, u_len);
-        }
+        } else { memcpy(data, buf + off, u_len); }
     }
 
     # Re-verify each payload's content hash against the index.
@@ -495,8 +479,11 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
         var e = vec_get(entries, i);
         if (apkg_afe_has_payload(e) == 1) {
             var sz = apkg_afe_size(e);
-            # Payload must lie within the inflated buffer (no OOB hash read).
-            if (cursor + sz > u_len) { return 0; }
+            # The payload must lie within the inflated buffer, and where the installer
+            # will take it from: what is hashed here is what gets written. The size and
+            # the offset are the index's own claims, and either may be negative.
+            if (sz < 0 || sz > u_len - cursor) { return 0; }
+            if (apkg_afe_data_offset(e) != cursor) { return 0; }
             var hh = apkg_afe_sha256(e);
             if (hh != 0) {
                 if (strlen(hh) == 64) {
@@ -515,6 +502,7 @@ fn ark_pkg_read(path_cstr, max_len, why = 0, pool = 0) {
         }
         i = i + 1;
     }
+    if (cursor != u_len) { return 0; }     # bytes that no file claims
 
     # Whole-data hash (matches takumi's data_hash field).
     var data_hash = "";
@@ -867,7 +855,9 @@ fn apkg_apply_dir_modes(entries, root, made, kept, unset) {
 # this is the same vec the upgrade-replace path unlinks. Created directories are
 # left in place (harmless empty dirs) and the package is never registered, so
 # nothing claims them. Called when a pass-1/pass-2 write fails so a failed
-# install does not leave a half-populated tree behind.
+# install does not leave a half-populated tree behind. What the install had replaced
+# does not come back: in an upgrade the old version's files are gone by then, and its
+# record stays.
 fn ark_install_rollback(files, install_root_cstr) {
     var ri = 0;
     while (ri < vec_len(files)) {
@@ -875,6 +865,17 @@ fn ark_install_rollback(files, install_root_cstr) {
         ri = ri + 1;
     }
     return 0;
+}
+
+# The failure of an install or a removal that changed the files and could not record it.
+fn ark_unsaved_result(mgr, name, done, source) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: ");
+    str_builder_add(sb, name);
+    str_builder_add_cstr(sb, done);
+    str_builder_add_cstr(sb, ", but the package database could not be saved: ");
+    str_builder_add(sb, pdb_path(amgr_db(mgr)));
+    return ark_result_new(0, str_builder_build(sb), vec_new(), source);
 }
 
 # What a package that ark chose, rather than one the user named as a file, has to be:
@@ -1001,6 +1002,10 @@ fn ark_pkg_install_inner(mgr, ark_path_cstr, install_root_cstr, max_len, record_
 # executor records the op in its plan-wide txn — M1), so there is no nested
 # transaction. Returns an ArkResult.
 fn ark_pkg_install_opened(mgr, p, install_root_cstr, record_txn, source) {
+    # With a database that did not load, what is installed is not known and what this
+    # install does could not be recorded.
+    var problem = ark_db_problem(mgr);
+    if (problem != 0) { return ark_result_new(0, problem, vec_new(), source); }
     var m = apkg_manifest(p);
     var name = str_from(apkg_man_name(m));
     var version = str_from(apkg_man_version(m));
@@ -1152,9 +1157,32 @@ fn ark_pkg_install_opened(mgr, p, install_root_cstr, record_txn, source) {
         if (strlen(sig) > 0) { pdbe_set_signature(entry, str_from(sig)); }
     }
     pkg_db_register(amgr_db(mgr), entry);
+    # What the user has to know about the files, whether or not the rest works out.
+    var notes = vec_new();
+    var setid = apkg_setid_entries(entries);
+    if (vec_len(setid) > 0) {
+        var ssb = str_builder_new();
+        str_builder_add(ssb, name);
+        str_builder_add_cstr(ssb, ": setuid/setgid files installed: ");
+        apkg_add_setid_list(ssb, setid);
+        vec_push(notes, str_builder_build(ssb));
+    }
+    if (apkg_format(p) == ARK_FORMAT_V1 && nfiles > 0) {
+        var osb = str_builder_new();
+        str_builder_add(osb, name);
+        str_builder_add_cstr(osb, ": an old package (.ark format 1) with no file modes: its files are 0644,");
+        str_builder_add_cstr(osb, " so its programs cannot run. Rebuild it with takumi");
+        vec_push(notes, str_builder_build(osb));
+    }
+    apkg_note_list(notes, name, ": could not set the mode of ", unset);
+    apkg_note_list(notes, name, ": kept the mode of existing directories: ", kept);
+
     # Persist the store to disk — every ark process reloads packages.json, so an
-    # in-memory-only register would be lost across the CLI lifecycle.
-    pkg_db_save(amgr_db(mgr));
+    # in-memory-only register would be lost across the CLI lifecycle. The files stay
+    # when that fails: in an upgrade the old ones are gone already.
+    if (pkg_db_save(amgr_db(mgr)) == 0) {
+        return ark_result_add_notes(ark_unsaved_result(mgr, name, " is installed", source), notes);
+    }
 
     # Record the install in the transaction log, unless the caller owns the
     # transaction (executor path — the op is recorded in the plan-wide txn).
@@ -1177,25 +1205,7 @@ fn ark_pkg_install_opened(mgr, p, install_root_cstr, record_txn, source) {
     var affected = vec_new();
     vec_push(affected, name);
     var res = ark_result_new(1, str_builder_build(sb), affected, source);
-    var notes = ares_notes(res);
-    var setid = apkg_setid_entries(entries);
-    if (vec_len(setid) > 0) {
-        var ssb = str_builder_new();
-        str_builder_add(ssb, name);
-        str_builder_add_cstr(ssb, ": setuid/setgid files installed: ");
-        apkg_add_setid_list(ssb, setid);
-        vec_push(notes, str_builder_build(ssb));
-    }
-    if (apkg_format(p) == ARK_FORMAT_V1 && nfiles > 0) {
-        var osb = str_builder_new();
-        str_builder_add(osb, name);
-        str_builder_add_cstr(osb, ": an old package (.ark format 1) with no file modes: its files are 0644,");
-        str_builder_add_cstr(osb, " so its programs cannot run. Rebuild it with takumi");
-        vec_push(notes, str_builder_build(osb));
-    }
-    apkg_note_list(notes, name, ": could not set the mode of ", unset);
-    apkg_note_list(notes, name, ": kept the mode of existing directories: ", kept);
-    return res;
+    return ark_result_add_notes(res, notes);
 }
 
 # Public install: read+verify+materialize+register AND record its own
@@ -1213,6 +1223,8 @@ fn ark_pkg_install(mgr, ark_path_cstr, install_root_cstr, max_len) {
 # remove transaction; when 0 the caller owns the txn (executor / rollback).
 # Returns an ArkResult; success even if some files were already gone.
 fn ark_pkg_remove_inner(mgr, name_str, install_root_cstr, record_txn) {
+    var problem = ark_db_problem(mgr);
+    if (problem != 0) { return ark_result_new(0, problem, vec_new(), SOURCE_MARKETPLACE); }
     var db = amgr_db(mgr);
     var entry = pkg_db_get(db, str_data(name_str));
     if (entry == 0) {
@@ -1233,7 +1245,7 @@ fn ark_pkg_remove_inner(mgr, name_str, install_root_cstr, record_txn) {
     }
     pkg_db_unregister(db, name_str);
     # Persist the store — the removal must survive across CLI processes.
-    pkg_db_save(db);
+    if (pkg_db_save(db) == 0) { return ark_unsaved_result(mgr, name_str, " is removed", esrc); }
 
     if (record_txn == 1) {
         var log = amgr_log(mgr);

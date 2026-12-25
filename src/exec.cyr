@@ -207,9 +207,9 @@ fn exec_native_step(mgr, step, record_txn) {
 
 # Execute (or, when dry_run==1, describe) an InstallPlan.
 # Returns an ArkResult: success(1)/message, or failure(0)/message on the
-# first non-zero step. On a real run, each step is recorded to the
-# transaction log; the transaction is committed on success or failed on
-# the first error so rollback can later reverse it.
+# first non-zero step. A real run is one transaction, committed on success or
+# failed on the first error. The log gets its result and the number of its
+# steps. A failed one cannot be rolled back.
 fn exec_plan(mgr, iplan, dry_run) {
     var steps = iplan_steps(iplan);
     var n = vec_len(steps);
@@ -243,7 +243,7 @@ fn exec_plan(mgr, iplan, dry_run) {
         if (argv == 0) {
             # Native step (marketplace/community, or system under BACKEND_NATIVE):
             # ark's own `.ark` installer runs it — no external command. The op is
-            # recorded in this plan's transaction so rollback can reverse it.
+            # recorded in this plan's transaction, for a rollback in this process.
             if (dry_run == 1) {
                 str_builder_add_cstr(sb, "  (native) ");
                 if (step_op_type(step) == OP_REMOVE) { str_builder_add_cstr(sb, "remove "); }

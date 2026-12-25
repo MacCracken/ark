@@ -91,6 +91,41 @@ fn bmain() {
     while (i < n) { pkg_db_check_integrity(db); i = i + 1; }
     report("db_integrity_20", n, t0, now_us());
 
+    # A database of 500 packages with 10 files each, from disk: what every ark command does
+    # first. JSON parsing is most of it.
+    var path = "/tmp/ark-bench-db.json";
+    ark_unlink(path);
+    var big = pkg_db_load(str_from(path));
+    i = 0;
+    while (i < 500) {
+        var bsb = str_builder_new();
+        str_builder_add_cstr(bsb, "pkg-");
+        str_builder_add_int(bsb, i);
+        var be = db_entry_new(str_builder_build(bsb), str_from("1.0"), SOURCE_MARKETPLACE);
+        var k = 0;
+        while (k < 10) {
+            var fsb = str_builder_new();
+            str_builder_add_cstr(fsb, "/usr/share/pkg-");
+            str_builder_add_int(fsb, i);
+            str_builder_add_cstr(fsb, "/file-");
+            str_builder_add_int(fsb, k);
+            var fp = str_builder_build(fsb);
+            vec_push(pdbe_files(be), fp);
+            pdbe_set_file_hash(be, fp, str_from("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+            k = k + 1;
+        }
+        pkg_db_register(big, be);
+        i = i + 1;
+    }
+    if (pkg_db_save(big) == 0) { println("db_load_500: the database could not be written"); return 1; }
+    n = 20;
+    t0 = now_us();
+    i = 0;
+    while (i < n) { pkg_db_load(str_from(path)); i = i + 1; }
+    report("db_load_500", n, t0, now_us());
+    if (pkg_db_count(pkg_db_load(str_from(path))) != 500) { println("db_load_500: packages are missing"); return 1; }
+    ark_unlink(path);
+
     println("[tier3] transaction / output");
     # TransactionLog
     n = 10000;
@@ -123,4 +158,4 @@ fn bmain() {
 }
 
 var r = bmain();
-syscall(60, r);
+syscall(SYS_EXIT, r);

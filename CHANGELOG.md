@@ -5,6 +5,133 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.5.5] - 2026-12-24
+
+**cyrius 6.7.24. A package with a negative file size no longer crashes ark, a full disk no longer costs it the
+package database, and large packages install several times faster.** 769 → 1043 passed / 0 failed.
+
+### Fixed
+
+- **A package with a negative file size could crash ark** (`SIGSEGV`), before anything was installed. ark checked that
+  a file's end lies within the package's data, which a negative size passes. It now checks the size itself.
+- **ark could write other bytes than it had verified.** It hashed each file where the package's data has it, and wrote
+  it from the offset that the package's index gives. Where the two differed, a file got another file's contents and
+  the install succeeded. ark now refuses such a package. takumi has always written the offsets that ark checks for.
+- **A failed save destroyed `packages.json`.** ark writes a new file and renames it over the old one, and did not look
+  at whether the write had worked. On a full disk the record of every package was replaced by the part that fitted,
+  and ark could not save anything after that. Now the old file stays unless the new one is written whole, flushed and
+  closed.
+- **`ark restore` lost `packages.json` and the transaction log on a full disk.** It emptied each file before it wrote
+  it. Now the old file stays there too unless the new one is whole. `packages.json` or the log may be a symlink: it
+  stays one, and the file it names is replaced.
+- **A transaction was missing from `ark history` when the one before it had been cut short**, as a full disk can do.
+  The next record goes onto the same line, and ark read only one record per line. It now reads all of them.
+- **An install or a removal that could not be recorded was reported as a success.** It now fails with "is installed,
+  but the package database could not be saved" (or "is removed"), and the files stay as they are. If the database
+  cannot even be read, ark refuses before it touches a file.
+- **Names in a list were cut at an escaped quote, and a `#` comment inside a list was read for names.** This applies
+  to a recipe's lists, which `ark bazaar` shows, and to a package's `depends` and `groups`. The 574 recipes in zugot
+  read exactly as before.
+- **A backslash in a package's texts could turn into a line break or a tab**, because they were un-escaped twice: a
+  description with `C:\new` in it came out as `C:`, a line break and `ew`. ark prints only the name and the version of a package it installs.
+- **On agnos, `packages.json` and the log are flushed to the disk.** ark's `fsync` did nothing there, although the
+  kernel has the call since 1.57.18.
+- **A package could send commands to the terminal.** ark printed its name as it is, so an escape sequence in it could
+  set the window's title or recolour what follows. ark now writes a control character in its results as `\u001b`, and
+  a byte that is not UTF-8 as `\xff`. Line breaks and tabs stay. In the user name that `ark history` shows (`$USER`),
+  most control characters were written like that before; DEL and U+0080 to U+009F now are too.
+- With no resolver, `ark install` says so. It used to read a message that is not there. No way to get there is known.
+
+### Changed
+
+- **cyrius 6.7.18 → 6.7.24**, nous 1.7.5 → 1.7.6, mela 1.5.2 → 1.6.0, agnostik 2.0.0 → 2.0.1, with the 6.7.24 bundled
+  stdlib (sankoch 2.10.2, bayan 1.11.7, sigil 3.14.9, sandhi 1.14.10, sakshi 2.7.1). The stdlib's `unicode` is new in
+  the list: agnostik needs it.
+- **ark refuses more damaged packages**, with "package read or verification failed":
+  - a file type it does not know in a format 1 package (it was written as an ordinary file);
+  - a path, a link target or a manifest text with a NUL in it (it was cut there);
+  - a manifest list that is not a list of strings;
+  - data that belongs to no file, and bytes between the data and the root hash. 1.5.4 installed such packages;
+  - data that is stored uncompressed, or is empty, with a compressed length that differs from its real one. 1.5.4
+    refused these only when the length reached past the data into the root hash, and installed the others;
+  - a symlink without a target, or with an empty one. 1.5.4 stopped at it in the middle of the installation, with
+    "cannot create symlink". In an upgrade the old version's files were gone by then.
+
+  takumi 1.1.7 writes none of these, with one exception: a link that it cannot read gets an empty target.
+- **A marketplace text that is not valid JSON is refused, where 1.5.4 still read it**: one with a raw control character
+  (a tab, for example), with text that is not UTF-8, or with a number like `1e400`. This comes from nous 1.7.6 and mela
+  1.6.0. An integer too large for 64 bits, which 1.5.4 refused, is now read in a `manifest.json`.
+  - **One such `manifest.json` of an installed marketplace app** makes `ark list` fail, with the path of the file and the
+    reason. `ark status` shows the same error in place of its counts. `ark search` still lists what it found, and says
+    that the search is incomplete. All three exit 1. `ark install` does not find that app by name, and `ark info` says
+    why. Correct the text in that file and all of them work again.
+  - **Such an answer about a package's latest version** makes `ark install <name> --marketplace <url>` fail. It says that
+    the marketplace's answer is damaged, and where, for example "invalid UTF-8 in string at byte 53", or that the answer
+    is not a package manifest. It used to say "offline or unknown package" for every reason. `ark install
+    <name>@<version>` does not ask for that answer. `ark update` and `ark upgrade` pass over such a package without a
+    word, as they do when the marketplace cannot be reached.
+- **When apt's own cache is broken, ark says so.** `ark info` printed "not found in any source" and exited 0; it now
+  names the apt command that failed and exits 1. `ark install` of a marketplace package stops there too: ark asks apt
+  first and no longer takes a failure for "apt does not have it". Both come from nous 1.7.6.
+- **The message of a failed marketplace download names mela's limits**, 100 MiB and 300 seconds, among the possible
+  reasons. It said "offline or server unavailable" whatever the reason was.
+- **A database with a file name that is not UTF-8 still loads.** The new JSON parser refuses such a text. Without a
+  change, one such name would have made all of `packages.json` unreadable, and a `$USER` like that would have lost its
+  transactions. The files keep their format, and ark 1.5.4 reads them.
+- CI and the release download cyrius's installer to a file and then run it. A failed download used to run an empty
+  script, and the job stopped later with `cyrius: not found`.
+- The LICENSE notice now says "version 3 of the License only", as the manifest always did.
+
+### Verification
+
+- **Speed.** A package with five programs, 133 MB, 41 MB compressed: 13.2 s → **1.5 s**. One with a random file of 13 MB:
+  0.45 s → 0.08 s (best of 12 and 16 alternating runs). Nearly all of it is the new compiler and stdlib. Inflating
+  through the streaming decoder costs the same as the zlib wrapper it replaces.
+- **On agnos 1.58.2, in QEMU, ark installs a package** with files of mode 0755, 0644 and 0600, an empty file, a file
+  of 13,680,640 bytes and a symlink. Sizes, file modes and link are right, `packages.json` and the log are there, and
+  `e2fsck` finds nothing. `ark backup`, `ark restore` and `ark history` work there too. A directory that should be
+  0700 is 0755, with a warning: agnos cannot set it. On agnos 1.57.19 a file over 4,243,456 bytes did not install; the
+  kernel repaired that in 1.57.20.
+- **138 changes to the new code were tried, each one removing or altering a check or a step. The tests fail for 135.**
+  Two of the others ignore the results of `fsync` and of `close` when `packages.json` is saved: no test here can make
+  those calls fail. The third lets ark look past the end of a list that is cut off, which gives the same answer.
+- The crash, the wrong contents, the database lost by a save and by `ark restore`, the missing transaction and the
+  escape sequence were seen with ark 1.5.4 first, and are gone.
+- Every step of CI passes. The compiler's 3 warnings are gone.
+- Binary (`CYRIUS_DCE=1`, x86_64 Linux): 1,909,208 → **999,904 B**. The old source with the new toolchain is
+  1,007,808 B.
+- `cyrius coverage --exec`: the suite runs 405 of ark's 464 functions.
+
+`cyrius bench tests/ark.bcyr`, best of 60 alternating runs per side, on a machine busy with other work. `db_load_500`
+is new: it loads a database of 500 packages with 10 files each, 20 times.
+
+| bench | 1.5.4 (µs) | 1.5.5 (µs) | Δ |
+|---|---|---|---|
+| cmd_create (100k) | 44,201 | 24,823 | −43.8 % |
+| config_default (100k) | 54,785 | 29,088 | −46.9 % |
+| source_to_str (100k) | 4,784 | 2,816 | −41.1 % |
+| group_meta_pkg (100k) | 6,799 | 1,059 | −84.4 % |
+| db_search_20 (10k) | 27,258 | 14,882 | −45.4 % |
+| db_total_size_20 (10k) | 8,124 | 4,804 | −40.9 % |
+| db_integrity_20 (10k) | 22,655 | 16,333 | −27.9 % |
+| db_load_500 (20) | 534,491 | 229,945 | −57.0 % |
+| txn_begin_commit (10k) | 27,076 | 16,496 | −39.1 % |
+| output_display (10k) | 8,140 | 7,435 | −8.7 % |
+
+- Appended to `bench-history.csv` (tagged `2026-12-24-1.5.5`).
+
+### Known
+
+- ark does not say when a transaction could not be written to its log (roadmap, "Found at 1.5.5").
+- An upgrade that fails part of the way, on a full disk for example, leaves the package without its files, as in
+  1.5.4: ark removes the old ones first (roadmap, "Found at 1.5.5"). README and SECURITY.md promised otherwise and now
+  say so.
+- `ark rollback` reverses nothing, as in 1.5.4: it needs a transaction's steps, and the log keeps only their number
+  (roadmap, "Found at 1.4.3"). It refuses, and changes nothing. README promised otherwise, and the getting-started
+  guide did for a failed `--apply` and for an upgrade. Both now say so.
+- A package may still hold 2000 MiB of files at most. The stdlib can now unpack in pieces, but ark reads a package
+  into memory whole (roadmap).
+
 ## [1.5.4] - 2026-12-10
 
 **A package with more than 16 MiB of files installs, up to 2000 MiB.** 732 → 769 passed / 0 failed.

@@ -1,6 +1,6 @@
 # Ark
 
-**Ark** — Unified package manager for AGNOS. (v1.1.3 — system-backend seam + native `.ark` installer + real `ark upgrade`.)
+**Ark** — Unified package manager for AGNOS. The current version is in [`VERSION`](VERSION), and [CHANGELOG.md](CHANGELOG.md) says what each one changed.
 
 The vessel that carries the [zugot](https://github.com/MacCracken/zugot) (recipes) and builds the world from their definitions. Named after the ark that preserves knowledge through destruction.
 
@@ -34,7 +34,7 @@ ark verify [<package>]             # re-check installed files vs stored SHA-256
 ark history [count]                # recent transactions
 ark hold/unhold <pkg>              # prevent / allow upgrades
 ark pin/unpin <pkg>                # lock version/source
-ark rollback [txn-id]              # reverse a committed transaction
+ark rollback [txn-id]              # reverses nothing yet (see the getting-started guide)
 ark backup / ark restore <path>    # snapshot / restore the package DB
 ark bazaar <subcmd> <query>        # browse the community catalog
 ```
@@ -62,7 +62,7 @@ Syscall-divergent paths route through `src/portable.cyr` (ADR 0003).
 
 - **Plan-first execution**: `install`/`remove` produce an inspectable plan and run nothing without `--apply`; privileged steps go through shakti.
 - **Source-aware**: Ark knows where packages come from — system, marketplace, or app bundle. Each source has its own install/remove/upgrade path.
-- **Transactional**: Every operation is wrapped in a transaction with begin/commit/rollback. Failed installs don't leave the system in a broken state.
+- **Transactional**: ark records its installs, upgrades and removals in a transaction log. If the first install of a package fails, ark removes the files it has written. An upgrade that fails part of the way leaves the package without its files, because ark removes the old ones first; installing it again repairs that.
 - **Modes come from the package**: a `.ark` (format 2) records every file's and directory's mode, and ark sets it. A setuid or setgid file installs only from a trusted signer, or with `--allow-setuid`, and ark always names it ([ADR 0004](docs/adr/0004-file-modes-and-setuid.md)).
 - **Integrity checking**: `PackageDb` tracks installed files with SHA-256 hashes. Detects corruption, tampering, and missing files.
 
@@ -97,7 +97,7 @@ Syscall-divergent paths route through `src/portable.cyr` (ADR 0003).
 | Type | Description |
 |------|-------------|
 | `TransactionLog` | Persistent log of all package operations |
-| `Transaction` | Single atomic operation (begin → ops → commit/rollback/fail) |
+| `Transaction` | One recorded operation or plan (begin → ops → commit/rollback/fail) |
 | `TransactionOp` | Individual step within a transaction |
 
 ### Package Database
@@ -144,8 +144,8 @@ built-in defaults):
 3. `~/.config/ark/ark.toml`
 4. `/etc/agnos/ark.toml`
 
-User-writable sources (1–3) are skipped when running as root (euid 0), so a
-privileged invocation only honors `$ARK_CONFIG` and `/etc/agnos/ark.toml`.
+A user can set the first three, so ark skips them when it runs as root (euid 0) and
+reads only `/etc/agnos/ark.toml`.
 
 | Key | Meaning |
 |-----|---------|

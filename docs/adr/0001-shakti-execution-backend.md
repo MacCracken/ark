@@ -55,7 +55,7 @@ as a subprocess** via `process.cyr`, not by linking `dist/shakti.cyr`.
   to the transaction log, and runs a post-step integrity check. A
   non-zero step aborts the plan; the recorded transaction enables
   `ark_rollback` to build (and, once the executor exists, run) the
-  reverse plan.
+  reverse plan. (It does not: see [Since then](#since-then).)
 - The shakti **binary path is configurable** (default `/usr/bin/shakti`)
   via `ArkConfig`, so tests and non-AGNOS hosts can substitute a stub.
 
@@ -105,3 +105,10 @@ improving UX without changing the escalation path.
   shakti's audited logic, defeats the reason shakti exists.
 - **Shell out to `sudo`/`doas`.** Rejected: not the AGNOS-native path;
   loses shakti's policy model, capability dropping, and unified audit log.
+
+## Since then
+
+The decision stands, except for the rollback of an aborted plan. `ark_rollback` accepts only a
+committed transaction, so it refuses one that a failed step ended. It also needs the transaction's
+steps, and the log keeps only their number, so the `ark rollback` command, which starts from the
+log, refuses every transaction (roadmap, "Found at 1.4.3").

@@ -65,9 +65,11 @@ fn nous_resolve_r(r, name) {
         var known = collect_known_names(r);
         var sug = suggest_package(ne_msg(err), known);
         if (sug > 0) {
-            var msg = build_suggestion(ne_msg(err), sug);
+            var sb = str_builder_new();
+            ark_add_shown(sb, build_suggestion(ne_msg(err), sug));
+            str_builder_add_cstr(sb, "\n");
+            var msg = str_builder_build(sb);
             print(str_data(msg), str_len(msg));
-            print("\n", 1);
         }
         return Ok(0);
     }
@@ -78,8 +80,8 @@ fn nous_resolve_r(r, name) {
     return Ok(rr);
 }
 
+# The caller has checked `r`: this one's Err holds a nous error record, not a message.
 fn nous_resolve_all(r, names) {
-    if (r == 0) { return Err(1); }
     return resolver_resolve_all_with_recipes(r, names);
 }
 
@@ -577,7 +579,10 @@ fn ark_copy_file(src, dst) {
     var content = ark_read_whole(str_data(src));
     if (content == 0) { return 0 - 1; }
     if (apkg_mkdir_parents(str_data(dst)) != 0) { return 0 - 1; }
-    if (file_write_all(str_data(dst), str_data(content), str_len(content)) != str_len(content)) { return 0 - 1; }
+    # The new file takes dst's place once it is whole. Written into dst itself, a disk that
+    # runs full leaves the record of every package cut short. dst keeps its mode, and a
+    # link stays one.
+    if (file_replace_atomic(str_data(dst), str_data(content), str_len(content)) != 0) { return 0 - 1; }
     return 1;
 }
 
@@ -633,6 +638,7 @@ fn ark_install(mgr, packages, force) {
         return ark_result_new(0, str_from("No packages specified"), vec_new(), SOURCE_UNKNOWN);
     }
     var r = amgr_resolver(mgr);
+    if (r == 0) { return ark_result_new(0, str_from(NO_RESOLVER_MSG), vec_new(), SOURCE_UNKNOWN); }
 
     # Graph-based transitive resolution (nous 1.1.1)
     var result_t, result = nous_resolve_all(r, packages);
@@ -907,7 +913,7 @@ fn ark_build_upgrade_plan(mgr, updates, packages) {
 # Upgrade installed packages to their available versions. Real apply (M4 host
 # slice): builds a backend-aware plan (apt-get pkg=ver, or the native `.ark`
 # installer under BACKEND_NATIVE) and runs it through the executor — `--apply`
-# upgrades in a rollback-able transaction, `--dry-run` shows the commands, and
+# upgrades in one transaction, `--dry-run` shows the commands, and
 # plan-only (default) just describes. Update detection comes from nous
 # (apt-system today; native/marketplace detection is a nous producer gate).
 fn ark_upgrade(mgr, packages) {
@@ -1155,7 +1161,9 @@ fn ark_history(mgr, count) {
             var vsb = str_builder_new();
             str_builder_add(vsb, txn_status_to_str(txn_status(t), txn_errmsg(t)));
             str_builder_add_cstr(vsb, " | ");
-            str_builder_add(vsb, txn_user(t));
+            # $USER can hold anything. A line break in it is shown as \n here, so that it
+            # cannot look like a line of ark's own.
+            json_escape_str(vsb, txn_user(t));
             str_builder_add_cstr(vsb, " | ");
             str_builder_add_int(vsb, vec_len(txn_ops(t)));
             str_builder_add_cstr(vsb, " ops");

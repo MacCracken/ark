@@ -61,34 +61,66 @@ fn recipe_new() {
 
 # =========================================================================
 # TOML array parsing helper
-# Parses "[\"a\", \"b\", \"c\"]" into a vec of Str
 # =========================================================================
 
-fn ark_parse_toml_array(val) {
-    var result = vec_new();
-    if (val == 0) { return result; }
+# Push the strings of the TOML array `val` (its text, `["a", 'b']`) onto `out` as
+# Strs, un-escaped. An empty string is left out. Returns 1, or 0 when `val` is not
+# just that: no array, one that is not closed, a comma missing or one too many, or
+# something in it that is not a string. The strings it does hold are in `out` even
+# then. Comments outside the strings are skipped. A string in three quotes, which may
+# cross lines, is read with bayan's own functions for it.
+fn ark_toml_strings(val, out) {
+    if (val == 0) { return 0; }
     var d = str_data(val);
     var n = str_len(val);
-    if (n < 2) { return result; }
-    # Skip [ and ]
-    if (load8(d) != 91) { return result; }
+    if (n < 2) { return 0; }
+    if (load8(d) != 91) { return 0; }
+    var ok = 1;
+    var want = 1;                    # 1 where a string may come next
     var i = 1;
     while (i < n) {
         var c = load8(d + i);
-        if (c == 93) { break; }
-        if (c == 34) {
-            # Start of quoted string
-            i = i + 1;
-            var start = i;
-            while (i < n && load8(d + i) != 34) { i = i + 1; }
-            if (i > start) {
-                vec_push(result, str_new(d + start, i - start));
+        i = i + 1;
+        if (c == 93) {
+            return ok;
+        } elif (c == 35) {
+            while (i < n && load8(d + i) != 10) { i = i + 1; }
+        } elif (c == 44) {
+            if (want == 1) { ok = 0; }
+            want = 1;
+        } elif (c == 34 || c == 39) {
+            if (want == 0) { ok = 0; }
+            want = 0;
+            if (i + 1 < n && load8(d + i) == c && load8(d + i + 1) == c) {
+                var ml = _toml_parse_multiline_q(d, i - 1, n, c);
+                if (str_len(ml) > 0) { vec_push(out, ml); }
+                i = _toml_multiline_end_q(d, i - 1, n, c);
+                continue;
             }
-            i = i + 1;
-        } else {
-            i = i + 1;
+            var start = i;
+            while (i < n && load8(d + i) != c) {
+                if (c == 34 && load8(d + i) == 92) { i = i + 1; }
+                i = i + 1;
+            }
+            if (i > n) { i = n; }
+            if (i > start) {
+                var s = str_new(d + start, i - start);
+                if (c == 34) { s = bayan_toml_unescape(s); }
+                vec_push(out, s);
+            }
+            i = i + 1;               # past the closing quote
+        } elif (c != 32 && c != 9 && c != 10 && c != 13) {
+            ok = 0;
         }
     }
+    return 0;
+}
+
+# The strings of a TOML array, as a vec of Str. Of a list with a mistake in it, those
+# that can be read.
+fn ark_parse_toml_array(val) {
+    var result = vec_new();
+    ark_toml_strings(val, result);
     return result;
 }
 

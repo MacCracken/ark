@@ -1,7 +1,8 @@
 # 0003 — Syscall portability layer (host ↔ AGNOS)
 
 - **Status**: accepted
-- **Date**: 2026-06-29
+- **Date**: 2026-06-29. The state of agnos described here is that date's; what has
+  changed since is under [Since then](#since-then).
 - **Deciders**: ark maintainers
 - **Related**: [ADR 0002 — Package source model](0002-package-source-model.md);
   roadmap "Post-v1: 1.1.x — AGNOS track" (M3)
@@ -88,3 +89,13 @@ Key points:
 - **Add the wrappers to the vendored stdlib (`lib/`).** Rejected: `lib/` is
   re-synced from the toolchain pin (`cyrius lib sync`) and would be overwritten;
   the ABI-normalizing wrappers are ark policy, not stdlib.
+
+## Since then
+
+The decision stands. agnos closed both gaps, and each time only the shim changed:
+
+- **symlink** (#63) came with kernel 1.51.0. `ark_symlink` calls it, and a `.ark` with symlinks
+  installs on agnos.
+- **fsync** (#115) came with kernel 1.57.18, and `ark_fsync` calls it through the stdlib's `xfsync`
+  since ark 1.5.5. On an older kernel `xfsync` syncs every filesystem.
+- **`open` takes a create mode** since kernel 1.57.18 ([ADR 0004](0004-file-modes-and-setuid.md)).

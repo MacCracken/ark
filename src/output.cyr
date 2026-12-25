@@ -84,6 +84,40 @@ fn output_line_warning(text) {
 fn ark_output_new() { return vec_new(); }
 fn ark_output_add(out, line) { vec_push(out, line); }
 
+# Append `s` so that it cannot steer the terminal. It may be text from a package, a
+# marketplace or the environment. A control character (DEL and U+0080 to U+009F are some
+# too) is written as \u009b, and a byte that is not UTF-8 as \x9b. A line break and a tab
+# stay: ark puts them into its own messages.
+fn ark_add_shown(sb, s) {
+    var d = str_data(s);
+    var n = str_len(s);
+    var cp[8];
+    var from = 0;              # what is not in `sb` yet begins here
+    var i = 0;
+    while (i < n) {
+        var c = load8(d + i);
+        var w = 1;
+        var how = 0;           # how it is written, or 0: as it is
+        if (c < 32) {
+            if (c != 9 && c != 10) { how = "\\u00"; }
+        } elif (c >= 127) {
+            w = unicode_decode_utf8(d, i, n, &cp);
+            if (w < 0) { w = 1; how = "\\x"; }
+            elif (load64(&cp) < 160) { c = load64(&cp); how = "\\u00"; }
+        }
+        if (how != 0) {
+            str_builder_add(sb, str_new(d + from, i - from));
+            str_builder_add_cstr(sb, how);
+            str_builder_add_byte(sb, load8("0123456789abcdef" + (c >> 4)));
+            str_builder_add_byte(sb, load8("0123456789abcdef" + (c & 15)));
+            from = i + w;
+        }
+        i = i + w;
+    }
+    str_builder_add(sb, str_new(d + from, n - from));
+    return 0;
+}
+
 # Unified render: color=0 for plain, color=1 for ANSI
 fn ark_output_render(output, color) {
     var sb = str_builder_new();
@@ -95,7 +129,7 @@ fn ark_output_render(output, color) {
         if (t == LINE_HEADER) {
             if (color) { str_builder_add_cstr(sb, ANSI_BOLD); }
             str_builder_add_cstr(sb, "=== ");
-            str_builder_add(sb, oline_text(ln));
+            ark_add_shown(sb, oline_text(ln));
             str_builder_add_cstr(sb, " ===");
             if (color) { str_builder_add_cstr(sb, ANSI_RESET); }
             str_builder_add_cstr(sb, "\n");
@@ -103,44 +137,44 @@ fn ark_output_render(output, color) {
         if (t == LINE_PACKAGE) {
             str_builder_add_cstr(sb, "  ");
             if (color) { str_builder_add_cstr(sb, ANSI_CYAN); }
-            str_builder_add(sb, oline_name(ln));
+            ark_add_shown(sb, oline_name(ln));
             if (color) { str_builder_add_cstr(sb, ANSI_RESET); }
             str_builder_add_cstr(sb, " (");
-            str_builder_add(sb, oline_version(ln));
+            ark_add_shown(sb, oline_version(ln));
             str_builder_add_cstr(sb, ") [");
             str_builder_add(sb, source_to_str(oline_source(ln)));
             str_builder_add_cstr(sb, "] -- ");
-            str_builder_add(sb, oline_desc(ln));
+            ark_add_shown(sb, oline_desc(ln));
             str_builder_add_cstr(sb, "\n");
         }
         if (t == LINE_INFO) {
             str_builder_add_cstr(sb, "  ");
             if (color) { str_builder_add_cstr(sb, ANSI_BOLD); }
-            str_builder_add(sb, oline_key(ln));
+            ark_add_shown(sb, oline_key(ln));
             if (color) { str_builder_add_cstr(sb, ANSI_RESET); }
             str_builder_add_cstr(sb, ": ");
-            str_builder_add(sb, oline_value(ln));
+            ark_add_shown(sb, oline_value(ln));
             str_builder_add_cstr(sb, "\n");
         }
         if (t == LINE_SEPARATOR) { str_builder_add_cstr(sb, "---\n"); }
         if (t == LINE_SUCCESS) {
             if (color) { str_builder_add_cstr(sb, ANSI_GREEN); }
             str_builder_add_cstr(sb, "OK: ");
-            str_builder_add(sb, oline_text(ln));
+            ark_add_shown(sb, oline_text(ln));
             if (color) { str_builder_add_cstr(sb, ANSI_RESET); }
             str_builder_add_cstr(sb, "\n");
         }
         if (t == LINE_ERROR) {
             if (color) { str_builder_add_cstr(sb, ANSI_RED); }
             str_builder_add_cstr(sb, "ERROR: ");
-            str_builder_add(sb, oline_text(ln));
+            ark_add_shown(sb, oline_text(ln));
             if (color) { str_builder_add_cstr(sb, ANSI_RESET); }
             str_builder_add_cstr(sb, "\n");
         }
         if (t == LINE_WARNING) {
             if (color) { str_builder_add_cstr(sb, ANSI_YELLOW); }
             str_builder_add_cstr(sb, "WARN: ");
-            str_builder_add(sb, oline_text(ln));
+            ark_add_shown(sb, oline_text(ln));
             if (color) { str_builder_add_cstr(sb, ANSI_RESET); }
             str_builder_add_cstr(sb, "\n");
         }

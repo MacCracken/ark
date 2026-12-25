@@ -428,6 +428,65 @@ fn test_txn_log_reload() {
     if (ra != 0) { assert(str_eq(txn_user(ra), str_from("root")), "user kept"); }
     if (rb != 0) { assert_eq(txn_status(rb), TXN_ROLLED_BACK, "status rolled back"); }
     if (rd != 0) { assert_eq(txn_status(rd), TXN_FAILED, "status failed"); }
+    # A user name is what $USER holds. It comes back as it was, and `ark history` shows
+    # no control character of it.
+    var odd = "/tmp/ark-test-txn-reload-odd.log";
+    xunlink(odd);
+    var who = str_from("\x1b[2J\"\xe9\xc2\x9b\x7f\n");
+    var olog = txn_log_load(str_from(odd));
+    txn_log_commit(olog, txn_log_begin(olog, who));
+    olog = txn_log_load(str_from(odd));
+    assert_eq(txn_log_len(olog), 1, "a user that is not UTF-8 does not lose the record");
+    if (txn_log_len(olog) == 1) { assert(str_eq(txn_user(vec_get(tlog_txns(olog), 0)), who), "and is kept"); }
+    var ocfg = ark_config_default();
+    store64(ocfg + 56, str_from("/tmp/ark-test-txn-reload-db.json"));
+    store64(ocfg + 64, str_from(odd));
+    var otext = ark_output_to_display_string(ark_history(ark_mgr_new(ocfg), 5));
+    assert(str_contains(otext, str_from(" | \\u001b[2J\\\"\\xe9\\u009b\\u007f\\n | ")), "its control characters are shown as text");
+    xunlink(odd);
+
+    # A full disk cuts a record short, and the next one is written right behind it.
+    var torn = "/tmp/ark-test-txn-reload-torn.log";
+    xunlink(torn);
+    var root = str_from("root");
+    var tl = txn_log_load(str_from(torn));
+    txn_log_commit(tl, txn_log_begin(tl, root));
+    var one = ark_file_size(torn);
+    assert_eq(sf_limit(one + 30), 0, "limit the size of a file");
+    txn_log_commit(tl, txn_log_begin(tl, root));
+    sf_limit(0 - 1);
+    assert_eq(ark_file_size(torn), one + 30, "the second record is cut short");
+    tl = txn_log_load(str_from(torn));
+    assert_eq(txn_log_len(tl), 1, "and is none");
+    txn_log_rollback(tl, txn_log_begin(tl, str_from("next")));
+    tl = txn_log_load(str_from(torn));
+    assert_eq(txn_log_len(tl), 2, "the one behind it is read");
+    var nx = txn_log_get(tl, str_from("txn-000002"));
+    assert_nonnull(nx, "under its id");
+    if (nx != 0) {
+        assert_eq(txn_status(nx), TXN_ROLLED_BACK, "with its status");
+        assert(str_eq_cstr(txn_user(nx), "next"), "and its user");
+    }
+    # Of the third only the line end is missing. The fourth does not hide it.
+    sf_limit(ark_file_size(torn) + one - 1);
+    txn_log_commit(tl, txn_log_begin(tl, root));
+    sf_limit(0 - 1);
+    tl = txn_log_load(str_from(torn));
+    assert_eq(txn_log_len(tl), 3, "a record without its line end is whole");
+    txn_log_commit(tl, txn_log_begin(tl, root));
+    tl = txn_log_load(str_from(torn));
+    assert_eq(txn_log_len(tl), 4, "two on one line are two");
+    assert(str_eq_cstr(txn_log_begin(tl, root), "txn-000005"), "and the ids go on");
+    # Of the fifth there is one byte.
+    sf_limit(ark_file_size(torn) + 1);
+    txn_log_commit(tl, txn_log_begin(tl, root));
+    sf_limit(0 - 1);
+    tl = txn_log_load(str_from(torn));
+    txn_log_commit(tl, txn_log_begin(tl, root));
+    tl = txn_log_load(str_from(torn));
+    assert_eq(txn_log_len(tl), 5, "the record right behind it is read");
+    xunlink(torn);
+
     # Ids continue from the log, not from 1 again.
     var c = txn_log_begin(re, str_from("root"));
     assert(str_eq(c, str_from("txn-000004")), "next id continues after reload");
@@ -503,6 +562,65 @@ fn test_ark_output() {
 
     # Empty
     assert_eq(str_len(ark_output_to_display_string(ark_output_new())), 0, "empty output");
+}
+
+# `n` bytes of `text`, all of it when `n` is below 0, as ark shows them.
+fn sh_text(text, n) {
+    if (n < 0) { n = strlen(text); }
+    var sb = str_builder_new();
+    ark_add_shown(sb, str_new(text, n));
+    return str_builder_build(sb);
+}
+fn sh_is(text, want, what) { return assert(str_eq_cstr(sh_text(text, 0 - 1), want), what); }
+
+fn test_shown_text() {
+    test_group("text on the terminal");
+    sh_is("", "", "nothing");
+    sh_is(" plain ~ \"text\" \\", " plain ~ \"text\" \\", "plain text is itself");
+    sh_is("one\n\ttwo\n", "one\n\ttwo\n", "line breaks and tabs stay");
+    sh_is("\x1b[2J", "\\u001b[2J", "the first byte");
+    sh_is("ab\x1bcd\x07", "ab\\u001bcd\\u0007", "in the middle and at the end");
+    sh_is("\x1f\r\x08\x0b", "\\u001f\\u000d\\u0008\\u000b", "the control bytes beside the two that stay");
+    assert(str_eq_cstr(sh_text("a\x00b", 3), "a\\u0000b"), "a NUL");
+    sh_is("~\x7f", "~\\u007f", "DEL");
+    sh_is("\xc2\x80\xc2\x9b\xc2\x9f\xc2\xa0", "\\u0080\\u009b\\u009f\xc2\xa0", "U+0080 to U+009F, and not U+00A0");
+    sh_is("caf\xc3\xa9 \xe2\x80\x94 \xf0\x9f\x98\x80", "caf\xc3\xa9 \xe2\x80\x94 \xf0\x9f\x98\x80", "characters of 2, 3 and 4 bytes");
+    sh_is("\x9b2J \xe9", "\\x9b2J \\xe9", "a byte that is not UTF-8");
+    sh_is("\xe2\x82", "\\xe2\\x82", "a character cut short");
+
+    # Every text of every kind of line goes through it, and ark's own colours do not.
+    var e = str_from("\x1b");
+    var out = ark_output_new();
+    ark_output_add(out, output_line_header(e));
+    ark_output_add(out, output_line_package(e, e, SOURCE_SYSTEM, e));
+    ark_output_add(out, output_line_info(e, e));
+    ark_output_add(out, output_line_success(e));
+    ark_output_add(out, output_line_error(e));
+    ark_output_add(out, output_line_warning(e));
+    assert(str_eq_cstr(ark_output_render(out, 0), "=== \\u001b ===\n  \\u001b (\\u001b) [system] -- \\u001b\n  \\u001b: \\u001b\nOK: \\u001b\nERROR: \\u001b\nWARN: \\u001b\n"), "no line passes one on");
+    var red = ark_output_new();
+    ark_output_add(red, output_line_error(e));
+    var rsb = str_builder_new();
+    str_builder_add_cstr(rsb, ANSI_RED);
+    str_builder_add_cstr(rsb, "ERROR: \\u001b");
+    str_builder_add_cstr(rsb, ANSI_RESET);
+    str_builder_add_cstr(rsb, "\n");
+    assert(str_eq(ark_output_render(red, 1), str_builder_build(rsb)), "the colours are ark's");
+
+    # A suggestion is printed at once, and names a package from the registry.
+    var mkt = "/tmp/ark-state-shown";
+    state_put_manifest(mkt, "evil", "{\"agent\":{\"name\":\"evil\\u001b[31m\",\"version\":\"1\",\"description\":\"\"},\"runtime\":\"native\"}");
+    var r = amgr_resolver(state_mgr(mkt, BACKEND_NATIVE, 0));
+    var said = "/tmp/ark-state-shown/out";
+    xunlink(said);
+    var keep = sys_dup(1);
+    var fd = file_open(said, O_WRONLY | O_CREAT, 420);
+    sys_dup2(fd, 1);
+    nous_resolve_r(r, str_from("evil [31m"));
+    sys_dup2(keep, 1);
+    file_close(keep); file_close(fd);
+    assert(str_eq_cstr(ark_read_whole(said), "package 'evil [31m' not found. Did you mean 'evil\\u001b[31m'?\n"), "a suggestion too");
+    fm_sh("rm -rf /tmp/ark-state-shown");
 }
 
 # =========================================================================
@@ -742,6 +860,14 @@ fn test_manager() {
     assert(str_contains(text, str_from("ark status")), "status header");
     assert(str_contains(text, str_from(ARK_VERSION_STR)), "version");
     assert(str_contains(text, str_from("operational")) == 0, "no fixed 'operational' claim");
+
+    # With no resolver an install says so, instead of reading a message that is not there.
+    var names = vec_new();
+    vec_push(names, str_from("curl"));
+    store64(mgr + 8, 0);
+    var r = ark_install(mgr, names, 0);
+    assert_eq(ares_success(r), 0, "no resolver: install fails");
+    assert(str_eq_cstr(ares_message(r), NO_RESOLVER_MSG), "and says why");
 }
 
 # =========================================================================
@@ -1016,6 +1142,57 @@ fn test_backup_restore_report() {
     # A target that cannot be written: its parent is a file.
     acfg_set_db_path(cfg, str_from("/tmp/ark-state-live/packages.json/x/packages.json"));
     assert_eq(ares_success(ark_restore(mgr, dir)), 0, "a failed write is not a restore");
+    fm_sh("rm -rf /tmp/ark-state-bk /tmp/ark-state-live /tmp/ark-state-new");
+}
+
+# What the file at `path` holds is `want`.
+fn bk_is(path, want, what) {
+    var t = ark_read_whole(path);
+    if (t == 0) { return assert(0, what); }
+    return assert(str_eq_cstr(t, want), what);
+}
+
+# A copy that a full disk cuts short must not take the place of what was there.
+fn test_restore_failure() {
+    test_group("backup / restore on a full disk");
+    var mgr = fm_mgr();
+    var cfg = amgr_config(mgr);
+    store64(cfg + 48, str_from("/tmp/ark-fm/cache"));
+    var db = "/tmp/ark-fm/state/packages.json";
+    var log = "/tmp/ark-fm/state/transaction.log";
+    var bk = str_from("/tmp/ark-fm/bk");
+    fm_sh("cd /tmp/ark-fm; mkdir state bk; printf old-db > state/packages.json; printf old-log > state/transaction.log; printf 'a new database' > bk/packages.json; printf 'a new log, and longer' > bk/transaction.log");
+
+    assert_eq(sf_limit(10), 0, "limit the size of a file");
+    var r = ark_restore(mgr, bk);
+    sf_limit(0 - 1);
+    assert_eq(ares_success(r), 0, "a database that does not fit is not restored");
+    assert(has(ares_message(r), "Could not copy /tmp/ark-fm/bk/packages.json") == 1, "and is named");
+    bk_is(db, "old-db", "the old one is still there");
+    bk_is(log, "old-log", "and the log");
+    sf_limit(16);
+    r = ark_restore(mgr, bk);
+    sf_limit(0 - 1);
+    assert_eq(ares_success(r), 0, "a log that does not fit is not restored");
+    assert(has(ares_message(r), "Could not copy /tmp/ark-fm/bk/transaction.log") == 1, "and is named");
+    bk_is(log, "old-log", "the old one is still there");
+    assert_eq(vec_len(dir_list(str_from("/tmp/ark-fm/state"))), 2, "nothing is left beside them");
+
+    # --- a backup that does not fit is none ---
+    sf_limit(10);
+    r = ark_backup(mgr);
+    sf_limit(0 - 1);
+    assert_eq(ares_success(r), 0, "a backup that does not fit fails");
+    assert_eq(fm_sh("test -z \"$(find /tmp/ark-fm/cache -type f)\""), 0, "and leaves no part of a file");
+
+    # --- what a restore keeps ---
+    fm_sh("cd /tmp/ark-fm; chmod 600 state/packages.json; mkdir elsewhere; mv state/transaction.log elsewhere; ln -s ../elsewhere/transaction.log state/transaction.log");
+    assert_eq(ares_success(ark_restore(mgr, bk)), 1, "with room both are restored");
+    bk_is(db, "a new database", "the database");
+    assert_eq(ark_path_mode(db), 384, "with the mode it had");
+    bk_is("/tmp/ark-fm/elsewhere/transaction.log", "a new log, and longer", "the log, where its link leads");
+    assert_eq(is_symlink(str_from(log)), 1, "and the link is still one");
+    fm_sh("rm -rf /tmp/ark-fm");
 }
 
 fn test_db_commands_report() {
@@ -1469,7 +1646,16 @@ fn test_marketplace() {
     var noat = ark_marketplace_install_arg(mgr, str_from("https://example.invalid/"),
       str_from("myapp"), str_from(""));
     assert_eq(ares_success(noat), 0, "resolve-latest fails closed when offline");
-    assert(str_contains(ares_message(noat), str_from("resolve latest")), "resolve-latest offline msg");
+    assert(str_eq_cstr(ares_message(noat), "ark: could not resolve latest version (offline or unknown package)"), "resolve-latest offline msg");
+
+    # mela does not say why a download failed, so ark names every reason. Nothing
+    # listens on port 1.
+    var down = ark_marketplace_install(mgr, str_from("http://127.0.0.1:1"),
+      str_from("/tmp/ark-mkt-cache"),
+      str_from("myapp"), str_from("9.9.9"),
+      str_from("/tmp/ark-mkt-root"), 1048576);
+    assert_eq(ares_success(down), 0, "a download from nowhere fails");
+    assert(str_contains(ares_message(down), str_from("more than 100 MiB or 300 seconds")), "mela's limits are among the reasons");
 
     # A leading '@' (no name) is still malformed.
     var bad_at = ark_marketplace_install_arg(mgr, str_from("https://example.invalid/"),
@@ -1901,6 +2087,50 @@ fn test_db_safety() {
     pkg_db_register(fresh, db_entry_new(str_from("y"), str_from("1"), SOURCE_SYSTEM));
     assert_eq(pkg_db_save(fresh), 1, "save proceeds on clean load");
 
+    # A file name that is not UTF-8. The database holds its bytes, and stays readable:
+    # bayan 1.11.2 refuses such a text, and ark could then not install, remove or list
+    # anything. The last one holds a lone byte, a whole character and one cut short.
+    var u8path = str_from("/tmp/ark-bytes-db.json");
+    xunlink(str_data(u8path));
+    var names = vec_new();
+    vec_push(names, str_from("/usr/share/caf\xe9"));
+    vec_push(names, str_from("/usr/share/caf\xc3\xa9"));
+    vec_push(names, str_from("/usr/share/\xff\"\xc3\xa9\\\xf0\x9f\x98"));
+    var udb = pkg_db_load(u8path);
+    var ue = db_entry_new(str_from("lat\xedn"), str_from("1"), SOURCE_MARKETPLACE);
+    var ui = 0;
+    while (ui < vec_len(names)) {
+        vec_push(pdbe_files(ue), vec_get(names, ui));
+        pdbe_set_file_hash(ue, vec_get(names, ui), str_from("hash"));
+        ui = ui + 1;
+    }
+    pkg_db_register(udb, ue);
+    assert_eq(pkg_db_save(udb), 1, "a database with a name that is not UTF-8 is saved");
+    udb = pkg_db_load(u8path);
+    assert_eq(pdb_loaded_ok(udb), 1, "and loads again");
+    ue = pkg_db_get(udb, "lat\xedn");
+    assert_nonnull(ue, "with its package");
+    if (ue != 0) {
+        assert_eq(vec_len(pdbe_files(ue)), 3, "and its files");
+        ui = 0;
+        while (ui < vec_len(pdbe_files(ue))) {
+            assert(str_eq(vec_get(pdbe_files(ue), ui), vec_get(names, ui)), "every byte of the name is back");
+            assert(str_eq_cstr(pdbe_get_file_hash(ue, vec_get(names, ui)), "hash"), "and its hash is found by it");
+            ui = ui + 1;
+        }
+    }
+    var nb = alloc(4);
+    store8(nb, 120); store8(nb + 1, 0); store8(nb + 2, 194); store8(nb + 3, 169);
+    assert_eq(str_len(ark_json_bytes(str_new(nb, 4))), 2, "a NUL and one character are one byte");
+    assert_eq(str_len(ark_json_bytes(str_new(nb, 3))), 3, "a NUL at the end is itself");
+    store8(nb + 2, 121);
+    assert_eq(str_len(ark_json_bytes(str_new(nb, 4))), 4, "and so is one before anything else");
+    # A broken text that is not UTF-8 either is still refused.
+    xunlink(str_data(u8path));
+    file_write_all(str_data(u8path), "{ \"\xe9\": ", 8);
+    assert_eq(pdb_loaded_ok(pkg_db_load(u8path)), 0, "a broken one is still refused");
+    xunlink(str_data(u8path));
+
     # json_escape_str emits the real \u00XX for control bytes, not a fixed NUL.
     var cb = alloc(3);
     store8(cb, 65); store8(cb + 1, 1); store8(cb + 2, 66);
@@ -2213,7 +2443,7 @@ fn lg_raw(sb, ptr, n) { str_builder_add(sb, str_new(ptr, n)); return 0; }
 # `n` bytes at `data`. The data block's two lengths are written as `u_len` and `c_len`, or
 # as they are when those are LG_TRUE; the root hash is right either way, so a lie reaches
 # the reader.
-var LG_TRUE = 0x7FFFFFFFFFFFFFFF;
+const LG_TRUE = 0x7FFFFFFFFFFFFFFF;
 
 fn lg_write(path, data, n, u_len, c_len) {
     var cap = n / 8 + 65536;
@@ -2350,9 +2580,500 @@ fn test_large_packages() {
     assert_eq(load8(d + 4999) & 0xFF, 7, "nothing is written past the declared length");
     assert_eq(apkg_inflate(c, cn, d, 5001), 0, "one byte less than declared");
     assert_eq(apkg_inflate(c, cn - 1, d, 5000), 0, "cut short");
+    assert_eq(apkg_inflate(c, cn + 1, d, 5000), 0, "a byte after the end of the stream");
     assert_eq(apkg_inflate(c, cn, d, 5000), 1, "and a failure leaves nothing behind for the next");
 
     ark_unlink(f);
+    fm_sh("rm -rf /tmp/ark-fm");
+}
+
+# --- packages built field by field ------------------------------------
+
+# An unsigned package whose manifest and index say whatever a test wants. The root hash
+# is right, so a false field reaches the reader. pk_open, a pk_entry for each of the
+# `count` files, then pk_close.
+fn pk_open(ver, man, man_len, count, flags = 0) {
+    var sb = str_builder_new();
+    lg_put(sb, 0x4B524189, 4);
+    lg_put(sb, ver, 2);
+    lg_put(sb, flags, 2);                # 0: neither signed nor compressed
+    lg_put(sb, ARK_ALGO_DEFLATE, 1);
+    lg_put(sb, 6, 1);
+    lg_put(sb, ARK_ALGO_SHA256, 1);
+    lg_put(sb, 0, 5);
+    lg_put(sb, man_len, 4);
+    lg_raw(sb, man, man_len);
+    lg_put(sb, count, 4);
+    return sb;
+}
+
+# One index entry. `body` is what its hash is taken of, `body_n` bytes, or 0 for an
+# entry with no hash. `target_n` below 0 is an entry with no link target.
+fn pk_entry(sb, ver, ft, path, path_n, size, body, body_n, target, target_n, doff) {
+    var eflags = 0;
+    if (body != 0) { eflags = eflags | 1; }
+    if (target_n >= 0) { eflags = eflags | 2; }
+    lg_put(sb, ft, 1);
+    lg_put(sb, eflags, 1);
+    if (ver == 2) {
+        if (ft == ARK_FT_SYMLINK) { lg_put(sb, 0, 2); } else { lg_put(sb, 0x1A4, 2); }
+    }
+    lg_put(sb, path_n, 4);
+    lg_raw(sb, path, path_n);
+    lg_put(sb, size, 8);
+    if (body != 0) {
+        var dg = alloc(32);
+        sha256_global_init();
+        var h = sha256_init();
+        sha256_update(h, body, body_n);
+        sha256_finalize(h, dg);
+        fl_free(h);
+        lg_raw(sb, dg, 32);
+    }
+    if (target_n >= 0) {
+        lg_put(sb, target_n, 4);
+        lg_raw(sb, target, target_n);
+    }
+    lg_put(sb, doff, 8);
+    return 0;
+}
+
+# Add the data block, the `n` bytes at `data`, and the trailer, and write the package to
+# `path`. The block's two lengths are written as `u_len` and `c_len`, or as `n`.
+fn pk_close(sb, path, data, n, u_len = LG_TRUE, c_len = LG_TRUE) {
+    if (u_len == LG_TRUE) { u_len = n; }
+    if (c_len == LG_TRUE) { c_len = n; }
+    lg_put(sb, u_len, 8);
+    lg_put(sb, c_len, 8);
+    lg_raw(sb, data, n);
+    var body = str_builder_build(sb);
+    var bn = str_len(body);
+    var out = alloc(bn + 33);
+    memcpy(out, str_data(body), bn);
+    sha256_global_init();
+    var h = sha256_init();
+    sha256_update(h, out, bn);
+    sha256_finalize(h, out + bn);
+    fl_free(h);
+    store8(out + bn + 32, 0);
+    if (file_write_all(path, out, bn + 33) != bn + 33) { return 0 - 1; }
+    return 0;
+}
+
+var PK = "/tmp/ark-fm/p.ark";
+
+# Write a package of two files, /a "abcd" and /b "efg", whose index gives them these
+# sizes and offsets. Their hashes are of 4 and 3 bytes. Returns the package, or 0.
+fn pk_two(ver, ft, size_a, off_a, size_b, off_b) {
+    var man = "[[manifest]]\nname = \"two\"\nversion = \"1.0\"\n";
+    var sb = pk_open(ver, man, strlen(man), 2);
+    pk_entry(sb, ver, ft, "/a", 2, size_a, "abcd", 4, 0, 0 - 1, off_a);
+    pk_entry(sb, ver, ft, "/b", 2, size_b, "efg", 3, 0, 0 - 1, off_b);
+    assert_eq(pk_close(sb, PK, "abcdefg", 7), 0, "write the package");
+    return ark_pkg_read(PK, 1048576);
+}
+
+# What the file `rel` in the scratch root holds, as a Str.
+fn fm_text(rel) {
+    var buf = alloc(256);
+    var n = file_read_all(apkg_join("/tmp/ark-fm/root", rel), buf, 256);
+    if (n < 0) { n = 0; }
+    return str_new(buf, n);
+}
+
+fn test_package_index() {
+    test_group("a package's index");
+    var mgr = fm_mgr();
+
+    # --- as takumi writes it ---
+    assert(pk_two(2, ARK_FT_REGULAR, 4, 0, 3, 4) != 0, "two files read");
+    assert_eq(ares_success(fm_install(mgr, PK)), 1, "and install");
+    assert(str_eq_cstr(fm_text("/a"), "abcd"), "the first holds its bytes");
+    assert(str_eq_cstr(fm_text("/b"), "efg"), "the second holds its own");
+
+    # --- a size is the index's own claim ---
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 0 - 0x10000000000, 0, 3, 0 - 0x10000000000), 0, "a negative size is refused");
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 4, 0, 0 - 1, 4), 0, "of the last file too");
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 0x7FFFFFFFFFFFFFFF, 0, 3, 4), 0, "the largest number is refused");
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 4, 0, 0x7FFFFFFFFFFFFFFF, 4), 0, "of the last file too");
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 4, 0, 4, 4), 0, "one byte more than there is, is refused");
+
+    # --- what is written is what was hashed ---
+    # /b's bytes pass the hash check where they lie, and the installer goes by the offset.
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 4, 0, 3, 0), 0, "an offset into another file is refused");
+    assert_eq(pk_two(2, ARK_FT_REGULAR, 4, 0 - 4096, 3, 4), 0, "an offset before the data is refused");
+    assert_eq(pk_two(2, ARK_FT_CONFIG, 4, 0, 3, 4096), 0, "one past the data is refused");
+    assert_eq(ares_success(fm_install(mgr, PK)), 0, "and does not install");
+
+    # --- a type nobody knows ---
+    assert(pk_two(1, ARK_FT_CONFIG, 4, 0, 3, 4) != 0, "format 1: the last known type reads");
+    assert_eq(pk_two(1, ARK_FT_CONFIG + 1, 4, 0, 3, 4), 0, "format 1: one past it is refused");
+    assert_eq(pk_two(2, ARK_FT_CONFIG + 1, 4, 0, 3, 4), 0, "format 2: as well");
+    # Neither of these leaves bytes in the data that no file claims.
+    var man = "[[manifest]]\nname = \"two\"\nversion = \"1.1\"\n";
+    var sb = 0;
+    var ver = 1;
+    while (ver <= 2) {
+        sb = pk_open(ver, man, strlen(man), 2);
+        pk_entry(sb, ver, ARK_FT_REGULAR, "/a", 2, 4, "abcd", 4, 0, 0 - 1, 0);
+        pk_entry(sb, ver, ARK_FT_CONFIG + 1, "/b", 2, 4, 0, 0, 0, 0 - 1, 0);
+        pk_close(sb, PK, "abcd", 4);
+        assert_eq(ark_pkg_read(PK, 1048576), 0, "and one that claims another file's bytes");
+        ver = ver + 1;
+    }
+
+    # --- an empty file, last in the data ---
+    sb = pk_open(2, man, strlen(man), 2);
+    pk_entry(sb, 2, ARK_FT_REGULAR, "/a", 2, 4, "abcd", 4, 0, 0 - 1, 0);
+    pk_entry(sb, 2, ARK_FT_REGULAR, "/empty", 6, 0, "", 0, 0, 0 - 1, 4);
+    pk_close(sb, PK, "abcd", 4);
+    assert_eq(ares_success(fm_install(mgr, PK)), 1, "an empty file at the end installs");
+    assert_eq(ark_file_size("/tmp/ark-fm/root/empty"), 0, "and is empty");
+
+    # A file with no hash and a negative size, then one whose hash would be taken of what
+    # lies before the data. ark 1.5.4 crashed on this one.
+    sb = pk_open(2, man, strlen(man), 2);
+    pk_entry(sb, 2, ARK_FT_REGULAR, "/a", 2, 0 - 0x10000000000, 0, 0, 0, 0 - 1, 0);
+    pk_entry(sb, 2, ARK_FT_REGULAR, "/b", 2, 4, "abcd", 4, 0, 0 - 1, 0 - 0x10000000000);
+    pk_close(sb, PK, "abcd", 4);
+    assert_eq(ark_pkg_read(PK, 1048576), 0, "a negative size with no hash is refused");
+
+    # --- names that end early, and links that lead nowhere ---
+    var nul = alloc(4);
+    store8(nul, 47); store8(nul + 1, 97); store8(nul + 2, 0); store8(nul + 3, 98);
+    sb = pk_open(2, man, strlen(man), 1);
+    pk_entry(sb, 2, ARK_FT_REGULAR, nul, 4, 4, "abcd", 4, 0, 0 - 1, 0);
+    pk_close(sb, PK, "abcd", 4);
+    assert_eq(ark_pkg_read(PK, 1048576), 0, "a path with a NUL is refused");
+    sb = pk_open(2, man, strlen(man), 1);
+    pk_entry(sb, 2, ARK_FT_SYMLINK, "/l", 2, 0, 0, 0, nul, 4, 0);
+    pk_close(sb, PK, "", 0);
+    assert_eq(ark_pkg_read(PK, 1048576), 0, "a link target with a NUL is refused");
+    sb = pk_open(2, man, strlen(man), 1);
+    pk_entry(sb, 2, ARK_FT_SYMLINK, "/l", 2, 0, 0, 0, 0, 0 - 1, 0);
+    pk_close(sb, PK, "", 0);
+    assert_eq(ark_pkg_read(PK, 1048576), 0, "a link with no target is refused");
+    ver = 1;
+    while (ver <= 2) {
+        sb = pk_open(ver, man, strlen(man), 1);
+        pk_entry(sb, ver, ARK_FT_SYMLINK, "/l", 2, 0, 0, 0, "", 0, 0);
+        pk_close(sb, PK, "", 0);
+        assert_eq(ark_pkg_read(PK, 1048576), 0, "and one whose target is empty");
+        ver = ver + 1;
+    }
+    # The version installed above has /a. An upgrade removes it before it makes a link.
+    assert_eq(ares_success(fm_install(mgr, PK)), 0, "which does not install");
+    assert(str_eq_cstr(fm_text("/a"), "abcd"), "so the installed version keeps its files");
+    sb = pk_open(2, man, strlen(man), 1);
+    pk_entry(sb, 2, ARK_FT_SYMLINK, "/l", 2, 0, 0, 0, "a", 1, 0);
+    pk_close(sb, PK, "", 0);
+    assert(ark_pkg_read(PK, 1048576) != 0, "a link with one reads");
+    fm_sh("rm -rf /tmp/ark-fm");
+}
+
+# 1 if a package with this data block reads: the `n` bytes at `data`, given as `u_len`
+# bytes of files packed into `c_len`. Its one file /a is "abcd", or there is none when
+# `u_len` is 0.
+fn pk_block(ver, flags, data, n, u_len, c_len) {
+    var man = "[[manifest]]\nname = \"two\"\nversion = \"1.2\"\n";
+    var files = 1;
+    if (u_len == 0) { files = 0; }
+    var sb = pk_open(ver, man, strlen(man), files, flags);
+    if (files == 1) { pk_entry(sb, ver, ARK_FT_REGULAR, "/a", 2, 4, "abcd", 4, 0, 0 - 1, 0); }
+    assert_eq(pk_close(sb, PK, data, n, u_len, c_len), 0, "write the package");
+    if (ark_pkg_read(PK, 1048576) == 0) { return 0; }
+    return 1;
+}
+
+# The data block holds the files and nothing else, and ends where the trailer begins.
+fn test_package_data() {
+    test_group("a package's data");
+    fm_mgr();
+    var z = alloc(256);
+    var zn = deflate_compress_level("abcd", 4, z, 200, 6);
+    assert(zn > 0, "pack four bytes");
+    store8(z + zn, 0);
+    var packed = ARK_FLAG_COMPRESSED;
+
+    assert_eq(pk_block(2, packed, z, zn, 4, zn), 1, "packed: as takumi writes it");
+    assert_eq(pk_block(2, packed, z, zn + 1, 4, zn), 0, "a byte behind the block is refused");
+    assert_eq(pk_block(1, packed, z, zn + 1, 4, zn), 0, "in format 1 too");
+    assert_eq(pk_block(2, packed, z, zn + 1, 4, zn + 1), 0, "and one inside it");
+    assert_eq(pk_block(2, packed, z, zn, 4, zn + 1), 0, "a block that ends in the trailer is refused");
+    assert_eq(pk_block(2, 0, "abcd", 4, 4, 4), 1, "stored: as it is");
+    assert_eq(pk_block(2, 0, "abcd!", 5, 4, 4), 0, "a byte behind the block is refused");
+    assert_eq(pk_block(2, 0, "abcd!", 5, 4, 5), 0, "and one inside it");
+    assert_eq(pk_block(2, 0, "abcd", 4, 4, 0), 0, "a stored block that says it is empty is refused");
+    assert_eq(pk_block(2, packed, "", 0, 0, 0), 1, "no files: no block");
+    assert_eq(pk_block(2, packed, "!", 1, 0, 1), 0, "one with something in it is refused");
+    assert_eq(pk_block(2, packed, "!", 1, 0, 0), 0, "and so is a byte behind none");
+    assert_eq(pk_block(2, 0, "abcd!", 5, 5, 5), 0, "a byte that no file claims is refused");
+
+    # A file with no hash, one byte longer than the block: it would end in the trailer.
+    var man = "[[manifest]]\nname = \"two\"\nversion = \"1.2\"\n";
+    var c_len = 4;
+    while (c_len <= 5) {
+        var sb = pk_open(2, man, strlen(man), 1);
+        pk_entry(sb, 2, ARK_FT_REGULAR, "/a", 2, 5, 0, 0, 0, 0 - 1, 0);
+        pk_close(sb, PK, "abcd", 4, 5, c_len);
+        assert_eq(ark_pkg_read(PK, 1048576), 0, "a file does not reach past the block");
+        c_len = c_len + 1;
+    }
+    fm_sh("rm -rf /tmp/ark-fm");
+}
+
+# The manifest of a package whose [[manifest]] table is `text`, or 0 when it is refused.
+fn pk_manifest(text) {
+    var sb = pk_open(2, text, strlen(text), 0);
+    pk_close(sb, PK, "", 0);
+    var p = ark_pkg_read(PK, 1048576);
+    if (p == 0) { return 0; }
+    return apkg_manifest(p);
+}
+
+# pk_manifest of a table with a name, a version and `line`.
+fn pk_with(line) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[[manifest]]\nname = \"m\"\nversion = \"1\"\n");
+    str_builder_add_cstr(sb, line);
+    str_builder_add_cstr(sb, "\n");
+    return pk_manifest(str_cstr(str_builder_build(sb)));
+}
+
+# pk_manifest of a table with a name, a version and the text `value` at `key`, which can
+# be one of those two.
+fn pk_text(key, value) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[[manifest]]\n");
+    if (streq(key, "name") == 0) { str_builder_add_cstr(sb, "name = \"m\"\n"); }
+    if (streq(key, "version") == 0) { str_builder_add_cstr(sb, "version = \"1\"\n"); }
+    str_builder_add_cstr(sb, key);
+    str_builder_add_cstr(sb, " = \"");
+    str_builder_add_cstr(sb, value);
+    str_builder_add_cstr(sb, "\"\n");
+    return pk_manifest(str_cstr(str_builder_build(sb)));
+}
+
+# The manifest's texts, in the order test_package_manifest names them.
+fn pk_field(m, i) {
+    if (i == 0) { return apkg_man_name(m); }
+    if (i == 1) { return apkg_man_version(m); }
+    if (i == 2) { return apkg_man_description(m); }
+    if (i == 3) { return apkg_man_arch(m); }
+    if (i == 4) { return apkg_man_builder(m); }
+    if (i == 5) { return apkg_man_source_url(m); }
+    if (i == 6) { return apkg_man_source_hash(m); }
+    return apkg_man_license(m);
+}
+
+fn test_package_manifest() {
+    test_group("a package's manifest");
+    fm_mgr();
+
+    # takumi writes C:\new as "C:\\new". Un-escaped twice it is C: and a line break.
+    var m = pk_with("description = \"C:\\\\new \\\\\\\"q\"\nbuilder = \"a\\tb\"");
+    assert(m != 0, "escapes read");
+    if (m != 0) {
+        assert(streq(apkg_man_description(m), "C:\\new \\\"q") == 1, "a backslash stays one backslash");
+        assert(streq(apkg_man_builder(m), "a\tb") == 1, "an escaped tab is a tab");
+        assert_eq(apkg_man_license(m), 0, "a text that is not there is 0");
+        assert_eq(vec_len(apkg_man_groups(m)), 0, "and a list is empty");
+        assert_eq(apkg_man_release(m), 1, "the release is 1 when it is not there");
+    }
+
+    m = pk_with("depends = [\"a\\\"b\", \"C:\\\\n\"]\ngroups = [ # \"none\"\n  \"base\",\n]");
+    assert(m != 0, "lists read");
+    if (m != 0) {
+        assert_eq(vec_len(apkg_man_depends(m)), 2, "a quote inside a name does not end it");
+        assert(streq(vec_get(apkg_man_depends(m), 0), "a\"b") == 1, "the name with the quote");
+        assert(streq(vec_get(apkg_man_depends(m), 1), "C:\\n") == 1, "the name with the backslash");
+        assert_eq(vec_len(apkg_man_groups(m)), 1, "a name in a comment is no name");
+        assert(streq(vec_get(apkg_man_groups(m), 0), "base") == 1, "the one that is");
+    }
+
+    m = pk_with("release = -3\nsize_installed = -1\nbuild_date = 12");
+    assert(m != 0, "numbers read");
+    if (m != 0) {
+        assert_eq(apkg_man_release(m), 1, "a negative release is 1");
+        assert_eq(apkg_man_size_installed(m), 0, "a negative size is 0");
+        assert_eq(apkg_man_build_date(m), 12, "any other is itself");
+    }
+
+    assert_eq(pk_with("depends = [\"a\" \"b\"]"), 0, "a list without its comma is refused");
+    assert_eq(pk_with("groups = [\"a\", b]"), 0, "a name without quotes is refused");
+    assert_eq(pk_with("groups = \"[\\\"a\\\"]\""), 0, "a string that looks like a list is refused");
+    assert_eq(pk_with("depends = \"a\""), 0, "any string is, where a list belongs");
+    assert_eq(pk_with("depends = [\"a\\u0000b\"]"), 0, "a name with a NUL is refused");
+    assert_eq(pk_with("groups = [\"a\\u0000b\"]"), 0, "in either list");
+    assert(pk_with("later = [1, 2]") != 0, "a field ark does not read is not looked at");
+    m = pk_with("groups = [\n  \"\"\"a]\"\"\",\n  '''\nb''',\n]\ndepends = [\"c\"]");
+    assert(m != 0, "a list with triple-quoted strings reads");
+    if (m != 0) {
+        assert_eq(vec_len(apkg_man_groups(m)), 2, "with both of them");
+        assert(streq(vec_get(apkg_man_groups(m), 0), "a]") == 1, "the first");
+        assert(streq(vec_get(apkg_man_groups(m), 1), "b") == 1, "the second, from its own line");
+        assert(streq(vec_get(apkg_man_depends(m), 0), "c") == 1, "and the list after it");
+    }
+    assert_eq(pk_with("groups = [\"\"\"a\\u0000b\"\"\"]"), 0, "a NUL in one is refused too");
+
+    # A text ends at a NUL, and a version of 1, a NUL and 2 would install as 1. Each text by
+    # itself: with a NUL the package is refused, and without it the text is where it belongs.
+    var texts = vec_new();
+    vec_push(texts, "name"); vec_push(texts, "version"); vec_push(texts, "description");
+    vec_push(texts, "arch"); vec_push(texts, "builder"); vec_push(texts, "source_url");
+    vec_push(texts, "source_hash"); vec_push(texts, "license");
+    var i = 0;
+    while (i < vec_len(texts)) {
+        var key = vec_get(texts, i);
+        assert_eq(pk_text(key, "1\\u00002"), 0, "a text with a NUL is refused");
+        assert_eq(ark_pkg_read(PK, 1048576), 0, "and the package with it");
+        m = pk_text(key, "12");
+        assert(m != 0, "the same text without it reads");
+        if (m != 0) { assert(streq(pk_field(m, i), "12") == 1, "and is the field's own"); }
+        i = i + 1;
+    }
+    fm_sh("rm -rf /tmp/ark-fm");
+}
+
+# --- TOML lists -------------------------------------------------------
+
+# The strings of the list `text` joined with "|", and "?" first when it has a mistake.
+fn ts_read(text) {
+    var out = vec_new();
+    var sb = str_builder_new();
+    if (ark_toml_strings(str_from(text), out) == 0) { str_builder_add_cstr(sb, "?"); }
+    str_builder_add(sb, str_join(out, str_from("|")));
+    return str_builder_build(sb);
+}
+
+fn ts_is(text, want) {
+    var got = ts_read(text);
+    assert(str_eq_cstr(got, want), text);
+    return 0;
+}
+
+fn test_toml_strings() {
+    test_group("a TOML list of strings");
+    ts_is("[]", "");
+    ts_is("[ \"a\" , 'b',\n\t\"c\",\r\n]", "a|b|c");
+    ts_is("[\"a\\\"b\", \"c\\\\\"]", "a\"b|c\\");
+    ts_is("['a\\', \"'\", '\"']", "a\\|'|\"");
+    ts_is("[\"a\\tb\", 'a\\tb']", "a\tb|a\\tb");
+    ts_is("[\"a#b\", # \"no\"]\n \"c\"]", "a#b|c");
+    ts_is("[\"a]b\", \"c,d\"]", "a]b|c,d");
+    ts_is("[\"a\", \"\"]", "a");
+    ts_is("[\"a\"] # \"b\"", "a");
+    ts_is("[\"a\" \"b\"]", "?a|b");
+    ts_is("[\"a\",, \"b\"]", "?a|b");
+    ts_is("[, \"a\"]", "?a");
+    ts_is("[\"a\", 1]", "?a");
+    ts_is("[\"a\", b]", "?a");
+    ts_is("[\"a\"", "?a");
+    ts_is("[\"a", "?a");
+    ts_is("[\"a\\", "?a\\");
+    ts_is("\"a\"", "?");
+    ts_is("x\"a\"]", "?");
+    ts_is("[", "?");
+    ts_is("", "?");
+    assert_eq(ark_toml_strings(0, vec_new()), 0, "no value is no list");
+
+    test_group("a TOML list with triple-quoted strings");
+    ts_is("[\"\"\"a\"\"\", \"b\"]", "a|b");
+    ts_is("['''a''', 'b']", "a|b");
+    ts_is("[\"b\", \"\"\"a\"\"\"]", "b|a");
+    ts_is("[\"\"\"a\"\"\"]", "a");
+    ts_is("[\"\"\"\"\"\", '''''', \"b\"]", "b");
+    # over lines: a line break right after the opening quotes is not part of the text
+    ts_is("[\n  \"\"\"\na\nb\n\"\"\",\n  '''\r\nc\r\nd''', # \"\"\"\n]", "a\nb\n|c\nd");
+    ts_is("[\"\"\"\n\na\"\"\"]", "\na");
+    # what stands inside: quotes, brackets, commas, a comment sign
+    ts_is("[\"\"\"a\"b\"\"c, ] # '''\"\"\", '''d'e''f, ] # \"\"\"''']", "a\"b\"\"c, ] # '''|d'e''f, ] # \"\"\"");
+    # one or two quotes may stand before the closing three
+    ts_is("[\"\"\"a\"\"\"\", \"\"\"b\"\"\"\"\", '''c'''']", "a\"|b\"\"|c'");
+    ts_is("[\"\"\"a\"\"\"\"\"\"]", "?a\"\"|]");
+    # escapes, and a backslash that ends its line: in double quotes only
+    ts_is("[\"\"\"a\\tb\\\"\"\"\", '''a\\tb\\''']", "a\tb\"|a\\tb\\");
+    ts_is("[\"\"\"a \\\n   b\"\"\", '''c \\\n d''']", "a b|c \\\n d");
+    # a comma missing, and a string or a list that does not end
+    ts_is("[\"\"\"a\"\"\" \"b\"]", "?a|b");
+    ts_is("[\"b\" \"\"\"a\"\"\"]", "?b|a");
+    ts_is("[\"\"\"a\"\"\"", "?a");
+    ts_is("[\"\"\"a\"\", \"b\"]", "?a\"\", \"b\"]");
+    ts_is("[\"\"\"", "?");
+}
+
+# --- a database that cannot be saved ----------------------------------
+
+# Files of this process may not grow past `n` bytes. The write that would is told so
+# (EFBIG) once SIGXFSZ (25) is ignored. 160 is setrlimit and 1 is RLIMIT_FSIZE.
+fn sf_limit(n) {
+    var rl[16];
+    signal_ignore(25);
+    sys_getrlimit(1, &rl);
+    if (n < 0) { n = load64(&rl + 8); }
+    store64(&rl, n);
+    return syscall(160, 1, &rl);
+}
+
+fn test_db_save_failure() {
+    test_group("a database that cannot be saved");
+    var mgr = fm_mgr();
+    var state = "/tmp/ark-fm/state/packages.json";
+    assert_eq(ares_success(fm_install(mgr, "tests/fixtures/modes/unsigned.ark")), 0, "the setuid package needs a trusted key");
+    assert_eq(ares_success(fm_install(mgr, "tests/fixtures/sample-unsigned.ark")), 1, "a first package installs");
+    var size = ark_file_size(state);
+    assert(size > 100, "and is recorded");
+
+    # --- the write stops part of the way ---
+    assert_eq(sf_limit(100), 0, "limit the size of a file");
+    var saved = pkg_db_save(amgr_db(mgr));
+    sf_limit(0 - 1);
+    assert_eq(saved, 0, "a save that is cut short fails");
+    assert_eq(ark_file_size(state), size, "the old database is still there");
+    assert_eq(vec_len(dir_list(str_from("/tmp/ark-fm/state"))), 2, "and nothing beside it and the log");
+    assert_eq(pkg_db_count(pkg_db_load(str_from(state))), 1, "it still loads");
+
+    # --- the file is written, and cannot take its place ---
+    fm_sh("rm /tmp/ark-fm/state/packages.json; mkdir -p /tmp/ark-fm/state/packages.json/x");
+    assert_eq(pkg_db_save(amgr_db(mgr)), 0, "a save that cannot be renamed fails");
+    assert_eq(vec_len(dir_list(str_from("/tmp/ark-fm/state"))), 2, "and leaves no half behind");
+    var r = fm_install(mgr, "tests/fixtures/sample-unsigned.ark");
+    assert_eq(ares_success(r), 0, "an install that is not recorded fails");
+    assert(has(ares_message(r), "myapp is installed, but the package database could not be saved: /tmp/ark-fm/state/packages.json") == 1, "and says what was done");
+    assert(str_eq_cstr(fm_text("/etc/app.conf"), "port=8080\n"), "its files are there");
+    acfg_set_allow_setuid(amgr_config(mgr), 1);
+    r = fm_install(mgr, "tests/fixtures/modes/unsigned.ark");
+    assert_eq(ares_success(r), 0, "so does one with a setuid file");
+    assert_eq(fm_noted(r, "setuid/setgid files installed"), 1, "and the setuid file is named all the same");
+    r = ark_pkg_remove_inner(mgr, str_from("myapp"), "/tmp/ark-fm/root", 0);
+    assert_eq(ares_success(r), 0, "a removal that is not recorded fails");
+    assert(has(ares_message(r), "myapp is removed, but the package database could not be saved") == 1, "and says so too");
+    assert_eq(file_exists("/tmp/ark-fm/root/etc/app.conf"), 0, "its files are gone");
+
+    # --- a database that did not load: nothing is touched ---
+    mgr = fm_mgr();
+    fm_sh("mkdir -p /tmp/ark-fm/state; echo '{ not json' > /tmp/ark-fm/state/packages.json");
+    pdb_set_loaded_ok(amgr_db(mgr), 0);
+    r = fm_install(mgr, "tests/fixtures/sample-unsigned.ark");
+    assert_eq(ares_success(r), 0, "nothing installs over a database that did not load");
+    assert(has(ares_message(r), "package database could not be read") == 1, "and that is the reason");
+    assert_eq(file_exists("/tmp/ark-fm/root/etc/app.conf"), 0, "no file was written");
+    r = ark_pkg_remove_inner(mgr, str_from("myapp"), "/tmp/ark-fm/root", 0);
+    assert(has(ares_message(r), "package database could not be read") == 1, "a removal does not call the package absent");
+
+    # --- what counts as a failed flush ---
+    assert_eq(ark_flush_refused(0 - 22), 1, "EINVAL: there is no flush here");
+    assert_eq(ark_flush_refused(0 - 38), 1, "ENOSYS");
+    assert_eq(ark_flush_refused(0 - 95), 1, "EOPNOTSUPP");
+    assert_eq(ark_flush_refused(0 - 5), 0, "EIO is a failure");
+    assert_eq(ark_flush_refused(0 - 28), 0, "ENOSPC is one");
+    assert_eq(ark_flush_refused(0 - 1), 0, "agnos's -1 is one");
+    assert_eq(ark_flush_refused(0), 0, "0 is neither");
+    var fds[8];
+    assert_eq(sys_pipe(&fds), 0, "a pipe");
+    assert_eq(ark_fsync(load32(&fds + 4)), 0, "has nothing to flush");
+    file_close(load32(&fds)); file_close(load32(&fds + 4));
+    assert(ark_fsync(999) < 0, "a descriptor that is not open is an error");
     fm_sh("rm -rf /tmp/ark-fm");
 }
 
@@ -2801,6 +3522,29 @@ fn lt_refusal(have, src, latest) {
     return r;
 }
 
+# What is wrong with `answer` as a marketplace's answer about its latest package; the
+# version it gives when nothing is.
+fn lt_answer(answer) {
+    var why[8];
+    store64(&why, 0);
+    var version = ark_latest_read(str_from(answer), &why);
+    if (version != 0) { return version; }
+    return load64(&why);
+}
+
+fn test_latest_answer() {
+    test_group("latest: an answer that cannot be read");
+    assert(str_eq_cstr(lt_answer("{\"name\":\"p\",\"version\":\"2.0.0\",\"description\":\"caf\\u00e9\",\"category\":\"Utility\",\"publisher\":{\"name\":\"p\",\"key_id\":\"k\"}}"), "2.0.0"),
+      "a good one gives its version");
+    assert(str_eq_cstr(lt_answer("{\"name\":\"caf\xe9\"}"), "the marketplace's answer is damaged: invalid UTF-8 in string at byte 12"),
+      "a text that is not UTF-8");
+    assert(has(lt_answer("{\"name\":\"a\tb\"}"), "answer is damaged: "), "a raw tab in a text");
+    assert(has(lt_answer("<html>"), "answer is damaged: "), "no JSON");
+    assert(has(lt_answer(""), "answer is damaged: "), "nothing at all");
+    assert(str_eq_cstr(lt_answer("{\"name\":\"p\"}"), "the marketplace's answer is not a package manifest"), "JSON without a version");
+    assert(str_eq_cstr(lt_answer("[]"), "the marketplace's answer is not a package manifest"), "JSON that is no object");
+}
+
 fn test_latest_downgrade() {
     test_group("latest: which version is older");
     assert_eq(lt_older("2.1.0", "3.0.0", SOURCE_MARKETPLACE), 1, "2.1.0 < 3.0.0");
@@ -2854,6 +3598,7 @@ fn test_main() {
     test_package_db();
     test_transaction_log();
     test_ark_output();
+    test_shown_text();
     test_install_plan();
     test_sources_and_groups();
     test_security();
@@ -2866,6 +3611,7 @@ fn test_main() {
     test_status_own_packages();
     test_merge_installed();
     test_backup_restore_report();
+    test_restore_failure();
     test_db_commands_report();
     test_update_no_source();
     test_exec();
@@ -2893,11 +3639,19 @@ fn test_main() {
     test_load_config_from();
     test_large_packages();
     test_file_modes();
+    test_package_index();
+    test_package_data();
+    test_package_manifest();
+    test_toml_strings();
+    test_db_save_failure();
     test_cache_trust();
     test_package_identity();
+    test_latest_answer();
     test_latest_downgrade();
     return assert_summary();
 }
 
+# A count of failures: 256 of them would be exit status 0.
 var exit_code = test_main();
-syscall(60, exit_code);
+if (exit_code > 1) { exit_code = 1; }
+syscall(SYS_EXIT, exit_code);

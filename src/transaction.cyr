@@ -112,6 +112,45 @@ fn txn_log_new() {
     return p;
 }
 
+# Take the record `rec`, a parsed line of the log, into `log`. 0 is no record, and so is
+# anything without an id.
+fn txn_log_take(log, rec) {
+    var id_val = pdb_v_str_or(rec, "id", 0);      # 0 as well when rec is
+    if (id_val == 0) { return 0; }
+    var user_val = pdb_v_str_or(rec, "user", str_from("unknown"));
+    var status_val = pdb_v_str_or(rec, "status", str_from(""));
+    # The id is a cstring map key, so give it its own terminated copy.
+    id_val = str_from_buf(str_data(id_val), str_len(id_val));
+    var txn = txn_new(id_val, user_val);
+    if (str_eq_cstr(status_val, "Committed")) { txn_set_status(txn, TXN_COMMITTED); }
+    if (str_eq_cstr(status_val, "RolledBack")) { txn_set_status(txn, TXN_ROLLED_BACK); }
+    if (str_eq_cstr(status_val, "Failed")) { txn_set_status(txn, TXN_FAILED); }
+    if (str_starts_with(id_val, str_from("txn-"))) {
+        var num_str = str_sub(id_val, 4, str_len(id_val) - 4);
+        var num = str_to_int(num_str);
+        if (num >= tlog_next(log)) { tlog_set_next(log, num); }
+    }
+    var idx_map = tlog_index(log);
+    var txns = tlog_txns(log);
+    var id_cstr = str_data(txn_id(txn));
+    var existing_idx = map_get(idx_map, id_cstr);
+    if (existing_idx > 0) {
+        vec_set(txns, existing_idx - 1, txn);
+    } else {
+        vec_push(txns, txn);
+        map_set(idx_map, id_cstr, vec_len(txns));
+    }
+    return 0;
+}
+
+# Where the record at or after `at` in `line` begins, or the line's length when there is
+# none. No text in a record looks like this: the quotes inside one are escaped.
+fn txn_line_next(line, at) {
+    var i = str_index_of_cstr(str_sub(line, at, str_len(line) - at), "{\"id\":\"");
+    if (i < 0) { return str_len(line); }
+    return at + i;
+}
+
 fn txn_log_load(path) {
     var p = alloc(TLOG_SZ);
     store64(p, vec_new());
@@ -124,41 +163,14 @@ fn txn_log_load(path) {
     var lines = str_split(content, str_from("\n"));
     var i = 0;
     while (i < vec_len(lines)) {
+        # A record is a line. One that a full disk cut short has no line end, so the next
+        # one is on its line too.
         var line = vec_get(lines, i);
-        var pairs = 0;
-        if (str_len(line) > 2) { pairs = json_parse(line); }
-        # The lookup must match the key's type: json_get (and bayan_json_get_by_str)
-        # take a Str, so the cstring literals passed until 1.4.3 never matched and no
-        # record reloaded. bayan 1.11 names both forms; these keys are literals.
-        var id_val = 0;
-        if (pairs > 0) { id_val = bayan_json_get_by_cstr(pairs, "id"); }
-        if (id_val > 0) {
-            var user_val = bayan_json_get_by_cstr(pairs, "user");
-            var status_val = bayan_json_get_by_cstr(pairs, "status");
-            # Parsed values are slices into the line, not NUL-terminated; the id
-            # is a cstring map key, so give it its own terminated copy.
-            id_val = str_from_buf(str_data(id_val), str_len(id_val));
-            if (user_val == 0) { user_val = str_from("unknown"); }
-            if (status_val == 0) { status_val = str_from(""); }
-            var txn = txn_new(id_val, user_val);
-            if (str_eq_cstr(status_val, "Committed")) { txn_set_status(txn, TXN_COMMITTED); }
-            if (str_eq_cstr(status_val, "RolledBack")) { txn_set_status(txn, TXN_ROLLED_BACK); }
-            if (str_eq_cstr(status_val, "Failed")) { txn_set_status(txn, TXN_FAILED); }
-            if (str_starts_with(id_val, str_from("txn-"))) {
-                var num_str = str_sub(id_val, 4, str_len(id_val) - 4);
-                var num = str_to_int(num_str);
-                if (num >= tlog_next(p)) { tlog_set_next(p, num); }
-            }
-            var idx_map = tlog_index(p);
-            var txns = tlog_txns(p);
-            var id_cstr = str_data(txn_id(txn));
-            var existing_idx = map_get(idx_map, id_cstr);
-            if (existing_idx > 0) {
-                vec_set(txns, existing_idx - 1, txn);
-            } else {
-                vec_push(txns, txn);
-                map_set(idx_map, id_cstr, vec_len(txns));
-            }
+        var at = 0;
+        while (at < str_len(line)) {
+            var next = txn_line_next(line, at + 1);
+            txn_log_take(p, ark_json_parse(str_sub(line, at, next - at)));
+            at = next;
         }
         i = i + 1;
     }

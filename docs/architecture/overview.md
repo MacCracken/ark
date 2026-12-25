@@ -17,7 +17,7 @@ ark (Cyrius binary; toolchain: the `cyrius` pin in cyrius.cyml)
   src/bazaar.cyr      -- community recipe catalog browse
   src/cli.cyr         -- parse_args, config load, confirmation, main()
   src/main.cyr        -- include barrel + entrypoint
-  tests/ark.tcyr      -- 570 assertions across the test groups (16 need ../zugot)
+  tests/ark.tcyr      -- 1043 assertions across the test groups (16 need ../zugot)
   tests/ark.bcyr      -- benchmarks (manual timing)
   fuzz/ark.fcyr       -- fuzz harnesses (txn-log / pkg-name / CLI / JSON-escape / recipe)
 ```
@@ -48,7 +48,8 @@ ark_execute(mgr, cmd)
     |
     +-- history --> txn_log_recent
     |
-    +-- rollback --> ark_rollback (source-aware reverse plan --> executor)
+    +-- rollback --> ark_rollback (source-aware reverse plan --> executor;
+    |                 refuses a transaction from an earlier run)
     |
     +-- backup/restore --> PackageDb snapshot to/from path
     |
@@ -77,9 +78,10 @@ the inner command for `SOURCE_SYSTEM` steps — direct `apt-get`, wrapper-fronte
 `apt-get`, or ark's native `.ark` installer. Native and marketplace/community
 steps route to `ark_pkg_install` / `ark_pkg_remove_inner` (`exec_native_step`):
 verify (root hash + signature + per-file hashes) → materialize → register in
-`PackageDb`, recording the op in the plan-wide transaction so `ark_rollback`
-reverses it. See [ADR 0001](../adr/0001-shakti-execution-backend.md) and
-[ADR 0002](../adr/0002-package-source-model.md).
+`PackageDb`, recording the op in the plan-wide transaction. `ark_rollback` can
+reverse it only in the same process, because the log on disk keeps the number of
+ops and not the ops: the `ark rollback` command always refuses. See
+[ADR 0001](../adr/0001-shakti-execution-backend.md) and [ADR 0002](../adr/0002-package-source-model.md).
 
 ### Portability shims (ark_* / src/portable.cyr)
 Host/AGNOS-divergent syscalls (`time`, `fsync`, `rename`, `unlink`, `mkdir`, `symlink`, `stat`)
@@ -88,15 +90,17 @@ x86_64-Linux and AGNOS, each resolving to the correct Sys number/ABI. See
 [ADR 0003](../adr/0003-syscall-portability-layer.md).
 
 ### TransactionLog (txn_log_*)
-Append-only JSONL persistence via `file_append_locked()` for crash
-recovery and concurrent access safety. Transaction lifecycle:
+Append-only JSONL. Each record is appended under a file lock and flushed, for crash
+recovery and concurrent access safety. A record that was cut short costs only itself: the
+next one, on the same line, is read. Transaction lifecycle:
 begin -> add_op -> mark_op_complete/failed -> commit/rollback/fail.
 
 ### PackageDb (pkg_db_*)
 Hashmap-backed registry of installed packages across all sources.
 Tracks files per package, ownership queries, dependency ordering
 (topological sort with cycle detection), hold/unhold state.
-Atomic save via temp+rename pattern.
+Atomic save: a temp file, written, flushed and closed, is renamed into place. If any
+of that fails, the old file stays and the save answers 0.
 
 ### ArkConfig (acfg_*)
 TOML config with search order: $ARK_CONFIG, ./ark.toml,
@@ -137,8 +141,11 @@ due to compiler stdin pipe limitation with dot notation.
 - **Plan-based execution**: Never executes installs directly
 - **Package name validation**: Rejects traversal, special chars, null bytes
 - **JSON escaping**: All serialized fields escaped to prevent injection
-- **Locked log writes**: file_append_locked() for concurrent safety
-- **Atomic DB writes**: temp+rename pattern for crash safety
+- **Locked log writes**: a file lock around each append, for concurrent safety
+- **Atomic DB writes**: a complete temp file is renamed into place, or the old one stays
+  (`ark backup` and `ark restore` too)
+- **Escaped output**: a control character in a name or a message is printed as `\u001b`,
+  so a package cannot steer the terminal. Line breaks and tabs stay
 - **Checked before cached**: a marketplace download is a `.part` file until its signer
   has been checked, then renamed into the cache (ADR 0005)
 - **Input sanitization**: CLI args validated before processing
@@ -147,18 +154,18 @@ due to compiler stdin pipe limitation with dot notation.
 
 ark consumes single-file `dist/*.cyr` library bundles (pinned in `cyrius.lock`)
 plus the Cyrius stdlib. It never reimplements resolution, crypto, or transport.
-Versions as of 1.5.4 (cyrius 6.7.18); `cyrius.cyml` / `cyrius.lock` are authoritative.
+Versions as of 1.5.5 (cyrius 6.7.24); `cyrius.cyml` / `cyrius.lock` are authoritative.
 
-- **nous** (1.7.5, git) -- Dependency resolution across system / marketplace /
+- **nous** (1.7.6, git) -- Dependency resolution across system / marketplace /
   flutter / community; pluggable `resolver_check_updates` for update detection.
-- **mela** (1.5.2, git) -- Marketplace client (download, `/latest` resolve) +
+- **mela** (1.6.0, git) -- Marketplace client (download, `/latest` resolve) +
   publisher keyring. ark can build a trust set from a keyring (only key versions
   valid now, since 1.5.1), but the install trust gate reads the flat `trust_keys`
   file today; the keyring is not wired in (roadmap, "Found at 1.5.1").
-- **agnostik** (2.0.0, git) -- Shared AGNOS manifest types (direct dep; also mela's).
-- **sigil** (3.13.15, folded into the stdlib) -- SHA-256 + Ed25519 (package
+- **agnostik** (2.0.1, git) -- Shared AGNOS manifest types (direct dep; also mela's).
+- **sigil** (3.14.9, folded into the stdlib) -- SHA-256 + Ed25519 (package
   integrity & signatures).
-- **sandhi** (1.13.7, folded into the stdlib) -- HTTP/TLS transport for
+- **sandhi** (1.14.10, folded into the stdlib) -- HTTP/TLS transport for
   marketplace downloads (also mela's).
 - **stdlib** (`bayan` TOML/JSON, `sankoch` DEFLATE, `bench`, etc.) -- string,
   fmt, alloc, vec, str, syscalls, io, args, assert, hashmap, tagged, toml, json,
