@@ -27,6 +27,7 @@ Decisions and their rationale are recorded as ADRs:
 - [ADR 0003 — Syscall portability layer](adr/0003-syscall-portability-layer.md)
 - [ADR 0004 — File modes, and who may install a setuid program](adr/0004-file-modes-and-setuid.md)
 - [ADR 0005 — What may enter the package cache, and who must have signed it](adr/0005-package-cache-trust.md)
+- [ADR 0006 — A package for another system](adr/0006-the-system-a-package-is-for.md)
 
 ## No undocumented constants
 

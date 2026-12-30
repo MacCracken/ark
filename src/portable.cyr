@@ -17,6 +17,16 @@
 # ark_symlink routes to the 4-arg agnos peer and ark_symlink_supported() is true.
 # =========================================================================
 
+# The system this ark runs on, by the name packages use for it (ADR 0006).
+fn ark_own_system() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return "agnos";
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return "linux";
+    #endif
+}
+
 # Wall-clock seconds since the Unix epoch. Host: chrono clock_epoch_secs
 # (time/gettimeofday); agnos: sys_time_unix (#46). Replaces raw syscall(201,0).
 fn ark_now_secs() {

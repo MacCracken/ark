@@ -2863,7 +2863,65 @@ fn pk_field(m, i) {
     if (i == 4) { return apkg_man_builder(m); }
     if (i == 5) { return apkg_man_source_url(m); }
     if (i == 6) { return apkg_man_source_hash(m); }
+    if (i == 8) { return apkg_man_system(m); }
     return apkg_man_license(m);
+}
+
+# Install a package "m" of no files that says it is for `system` (0: does not say),
+# with a manager that installs for `target` (0: as it comes).
+fn sy_install(system, target) {
+    var mgr = fm_mgr();
+    if (target != 0) { acfg_set_system(amgr_config(mgr), target); }
+    if (system == 0) { pk_with("license = \"x\""); } else { pk_text("system", system); }
+    var r = fm_install(mgr, PK);
+    assert_eq(pkg_db_is_installed(amgr_db(mgr), str_from("m")), ares_success(r), "registered if it was installed");
+    return r;
+}
+
+fn test_package_system() {
+    test_group("the system a package is for");
+    assert(streq(ark_own_system(), "linux") == 1, "this suite runs on Linux");
+    assert(streq(acfg_system(ark_config_default()), "linux") == 1, "and installs for it");
+    assert_eq(ares_success(sy_install(0, 0)), 1, "a package that does not say installs");
+    assert_eq(ares_success(sy_install("", 0)), 0, "one with an empty name for it does not");
+    assert_eq(ares_success(sy_install("linux", 0)), 1, "one for Linux installs");
+    assert_eq(ares_success(sy_install("any", 0)), 1, "and so does one for any system");
+    var r = sy_install("agnos", 0);
+    assert_eq(ares_success(r), 0, "one for AGNOS does not");
+    assert(str_eq(ares_message(r), str_from("ark: refusing install — m is for agnos, and this install is for linux." +
+          " For a root that agnos will run from, pass --root and --system agnos")) == 1, "and ark says why");
+    r = sy_install("plan9", 0);
+    assert_eq(ares_success(r), 0, "a system ark does not know is another one too");
+    assert(str_eq(ares_message(r), str_from("ark: refusing install — m is for plan9, and this install is for linux")) == 1,
+      "with no advice to pass a name that --system does not take");
+
+    test_group("installing for a root of AGNOS");
+    assert_eq(ares_success(sy_install("agnos", "agnos")), 1, "a package for AGNOS installs");
+    assert_eq(ares_success(sy_install("any", "agnos")), 1, "and one for any");
+    assert_eq(ares_success(sy_install(0, "agnos")), 1, "and one that does not say");
+    r = sy_install("linux", "agnos");
+    assert_eq(ares_success(r), 0, "one for Linux does not");
+    assert(str_eq(ares_message(r), str_from("ark: refusing install — m is for linux, and this install is for agnos")) == 1,
+      "and there is no advice: the user said which system");
+
+    test_group("a package for another system changes nothing");
+    var mgr = fm_mgr();
+    pk_with("system = \"linux\"");
+    assert_eq(ares_success(fm_install(mgr, PK)), 1, "version 1 is installed");
+    pk_manifest("[[manifest]]\nname = \"m\"\nversion = \"2\"\nsystem = \"agnos\"\n");
+    assert_eq(ares_success(fm_install(mgr, PK)), 0, "version 2, for AGNOS, is refused");
+    assert(str_eq(pdbe_version(pkg_db_get(amgr_db(mgr), "m")), str_from("1")) == 1, "and version 1 is still there");
+
+    test_group("--system");
+    assert_eq(ark_system_option_problem("linux", ""), 0, "this system needs no root");
+    assert_eq(ark_system_option_problem("linux", "/tmp/r"), 0, "and may have one");
+    assert_eq(ark_system_option_problem("agnos", "/tmp/r"), 0, "another one with a root");
+    assert(has(str_from(ark_system_option_problem("agnos", "")), "needs --root") == 1, "and not without");
+    assert(has(str_from(ark_system_option_problem("any", "/tmp/r")), "is linux or agnos") == 1, "any is none to install for");
+    assert(has(str_from(ark_system_option_problem("", "/tmp/r")), "is linux or agnos") == 1, "nor is no name");
+    file_write_all("/tmp/ark-fm/ark.toml", "[ark]\nsystem = \"agnos\"\n", 23);
+    assert(streq(acfg_system(load_config_from(str_from("/tmp/ark-fm/ark.toml"))), "linux") == 1, "not settable from a config file");
+    fm_sh("rm -rf /tmp/ark-fm");
 }
 
 fn test_package_manifest() {
@@ -2921,7 +2979,7 @@ fn test_package_manifest() {
     var texts = vec_new();
     vec_push(texts, "name"); vec_push(texts, "version"); vec_push(texts, "description");
     vec_push(texts, "arch"); vec_push(texts, "builder"); vec_push(texts, "source_url");
-    vec_push(texts, "source_hash"); vec_push(texts, "license");
+    vec_push(texts, "source_hash"); vec_push(texts, "license"); vec_push(texts, "system");
     var i = 0;
     while (i < vec_len(texts)) {
         var key = vec_get(texts, i);
@@ -3642,6 +3700,7 @@ fn test_main() {
     test_package_index();
     test_package_data();
     test_package_manifest();
+    test_package_system();
     test_toml_strings();
     test_db_save_failure();
     test_cache_trust();

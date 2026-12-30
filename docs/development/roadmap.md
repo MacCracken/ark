@@ -2,7 +2,7 @@
 
 > Per-release detail lives in [CHANGELOG.md](../../CHANGELOG.md). This roadmap
 > tracks the *shape*: what has shipped, what's open, and the forward AGNOS /
-> sovereignty track. Current release: **1.5.5**.
+> sovereignty track. Current release: **1.6.0**.
 
 ## Shipped
 
@@ -72,8 +72,10 @@
   save or `ark restore` keeps the old `packages.json`, and the install or removal that could not be saved is reported
   as failed. A control character in a package's name no longer reaches the terminal. Inflating goes through sankoch's
   streaming decoder, and large packages install several times faster.
+- **1.6.0 (2026-12-30) — a package for another system is refused.** takumi 1.2.0 writes into a package whether it is for
+  Linux or AGNOS. `--system` with `--root` installs into a root that the other one will run from (ADR 0006).
 
-**Deps (1.5.5):** cyrius 6.7.24; nous 1.7.6, mela 1.6.0, agnostik 2.0.1 (git; bayan
+**Deps (1.6.0):** cyrius 6.7.24; nous 1.7.6, mela 1.6.0, agnostik 2.0.1 (git; bayan
 1.11.7 via nous, satisfied by the stdlib fold); sigil 3.14.9, sandhi 1.14.10, sankoch
 2.10.2, bayan 1.11.7, sakshi 2.7.1 (cyrius stdlib).
 

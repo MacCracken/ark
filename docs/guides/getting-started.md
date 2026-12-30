@@ -64,6 +64,24 @@ ark install nginx --marketplace https://market.agnos.org/   # omit @version → 
 useful for inspection or unprivileged testing. The default (real root) needs
 appropriate privilege.
 
+### Packages for Linux and for AGNOS
+
+A package says which system its programs are for, and ark refuses one for another
+system than the one it runs on:
+
+```
+ERROR: ark: refusing install — puka is for agnos, and this install is for linux. For a root that agnos will run from, pass --root and --system agnos
+```
+
+So to put packages into an image of AGNOS from Linux:
+
+```bash
+ark install --system agnos --root /mnt/image --dir ./packages
+```
+
+A package made by takumi 1.1.7 or earlier does not say its system, and installs. See
+[ADR 0006](../adr/0006-the-system-a-package-is-for.md).
+
 ### Marketplace packages
 
 ark installs a marketplace package only if it is signed by a key listed in
@@ -145,7 +163,7 @@ system can use, and takes its counts from the same list as `ark list`:
 
 ```
 OK: === ark status ===
-  Version: 1.5.5
+  Version: 1.6.0
   Strategy: SystemFirst
   System backend: native
   Marketplace dir: /var/lib/agnos/marketplace
@@ -185,6 +203,8 @@ changes nothing. A failed transaction it refuses as "not committed".
 - `--no-color` — disable ANSI color output.
 - `--apply` / `--dry-run` — see the execution model above (install/remove/upgrade).
 - `--root <dir>` — install root for local/marketplace `.ark` installs.
+- `--system <linux|agnos>` — the system that will run what is installed (default: the
+  one ark runs on). Another one needs `--root`. Not a config key.
 - `--allow-setuid` — install setuid/setgid files from a package without a trusted
   signature ([ADR 0004](../adr/0004-file-modes-and-setuid.md)). A `--marketplace`
   install still needs a trusted signer. Not a config key.

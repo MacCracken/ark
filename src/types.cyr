@@ -16,7 +16,7 @@
 # Constants
 # =========================================================================
 
-var ARK_VERSION_STR = "1.5.5";
+var ARK_VERSION_STR = "1.6.0";
 
 var DEFAULT_TRANSACTION_LOG_PATH = "/var/lib/agnos/ark/transaction.log";
 var DEFAULT_PACKAGE_DB_PATH = "/var/lib/agnos/ark/packages.json";
@@ -283,7 +283,7 @@ fn ark_result_new(success, message, packages, source) {
 #         cache_dir(48) package_db_path(56) transaction_log_path(64)
 #         shakti_path(72) apply(80) trust_keys(88) require_signed(96)
 #         system_backend(104) apt_wrapper(112) native_root(120)
-#         marketplace_url(128) allow_setuid(136) => 144 bytes
+#         marketplace_url(128) allow_setuid(136) system(144) => 152 bytes
 #
 # shakti_path: setuid privilege-escalation binary the executor invokes for
 #   privileged steps (see docs/adr/0001-shakti-execution-backend.md).
@@ -291,12 +291,14 @@ fn ark_result_new(success, message, packages, source) {
 # trust_keys / require_signed: `.ark` signature trust anchor + fail-closed gate.
 # allow_setuid: install setuid/setgid files from a package whose signer is not
 #   trusted (ADR 0004). Set only by --allow-setuid, never from a config file.
+# system: the system that will run what is installed (ADR 0006), a cstr: the one ark
+#   runs on, or for a --root what --system says. Never from a config file.
 # system_backend: SOURCE_SYSTEM resolution+execution mode (ADR 0002) —
 #   BACKEND_APT (default) / BACKEND_APT_AGNOS / BACKEND_NATIVE.
 # apt_wrapper: command apt-get is fronted by in BACKEND_APT_AGNOS mode.
 # =========================================================================
 
-var ACFG_SZ = 144;
+var ACFG_SZ = 152;
 
 fn acfg_strategy(p) { return load64(p); }
 fn acfg_confirm_sys(p) { return load64(p + 8); }
@@ -337,6 +339,8 @@ fn acfg_marketplace_url(p) { return load64(p + 128); }
 fn acfg_set_marketplace_url(p, v) { store64(p + 128, v); }
 fn acfg_allow_setuid(p) { return load64(p + 136); }
 fn acfg_set_allow_setuid(p, v) { store64(p + 136, v); }
+fn acfg_system(p) { return load64(p + 144); }
+fn acfg_set_system(p, v) { store64(p + 144, v); }
 
 # apply modes (acfg_apply): how the executor treats a built plan.
 enum ApplyMode {
@@ -373,6 +377,7 @@ fn ark_config_default() {
     #endif
     store64(p + 112, str_from(DEFAULT_APT_WRAPPER));
     store64(p + 120, str_from(""));
+    store64(p + 144, ark_own_system());
     store64(p + 128, str_from(""));
     store64(p + 136, 0);
     return p;

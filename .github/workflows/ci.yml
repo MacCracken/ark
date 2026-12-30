@@ -69,6 +69,13 @@ jobs:
           test ! -e "$modes/usr"
           ./build/ark --no-color install --allow-setuid --root "$modes" tests/fixtures/modes/unsigned.ark
           test "$(stat -c %a "$modes/usr/bin/suid" "$modes/usr/bin/run" "$modes/etc/modes.conf" | xargs)" = "4755 755 644"
+          # A package for another system (ADR 0006): refused, unless the root is for that one.
+          other="$(mktemp -d)"
+          if ./build/ark --no-color install --root "$other" tests/fixtures/system/agnos.ark; then exit 1; fi
+          test ! -e "$other/usr"
+          if ./build/ark --no-color install --system agnos tests/fixtures/system/agnos.ark; then exit 1; fi
+          ./build/ark --no-color install --system agnos --root "$other" tests/fixtures/system/agnos.ark
+          test -f "$other/usr/bin/hello"
           # A marketplace package that ark refuses must not stay in the cache, where
           # installing it by name would find it (ADR 0005).
           mkt="$(mktemp -d)"

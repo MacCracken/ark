@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-30
+
+**ark refuses a package for another system.** 1043 → 1082 passed / 0 failed.
+
+### Added
+
+- **A package for AGNOS does not install on Linux, nor one for Linux on AGNOS.** takumi writes into a package which system it is for. ark installed
+  either, and an upgrade could replace a working program by one that cannot start. It now refuses before it changes anything. A package that does not
+  say its system installs as before: that is every one made so far. See [ADR 0006](docs/adr/0006-the-system-a-package-is-for.md).
+- **`ark install --system agnos --root <dir>`** installs packages for AGNOS into a root that AGNOS will run from, such as an image made on Linux.
+
 ## [1.5.5] - 2026-12-24
 
 **cyrius 6.7.24. A package with a negative file size no longer crashes ark, a full disk no longer costs it the

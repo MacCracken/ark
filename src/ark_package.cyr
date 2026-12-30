@@ -63,10 +63,10 @@ fn apkg_text(p, n) {
     return str_cstr_from_buf(p, n);
 }
 
-# --- manifest model (13 fields, field order == takumi's writer) -------
+# --- manifest model (14 fields, field order == takumi's writer) -------
 # name(0) version(8) release(16) description(24) arch(32) size_installed(40)
 # build_date(48) builder(56) source_url(64) source_hash(72) license(80)
-# groups(88) depends(96)  => 104 bytes
+# groups(88) depends(96) system(104)  => 112 bytes
 fn apkg_man_name(m) { return load64(m); }
 fn apkg_man_version(m) { return load64(m + 8); }
 fn apkg_man_release(m) { return load64(m + 16); }
@@ -80,6 +80,9 @@ fn apkg_man_source_hash(m) { return load64(m + 72); }
 fn apkg_man_license(m) { return load64(m + 80); }
 fn apkg_man_groups(m) { return load64(m + 88); }
 fn apkg_man_depends(m) { return load64(m + 96); }
+# The system its programs are for: "linux", "agnos" or "any" (takumi ADR 0018), or 0 in
+# a package from takumi 1.1.7 or earlier.
+fn apkg_man_system(m) { return load64(m + 104); }
 
 # --- file modes (takumi ADR 0016) -------------------------------------
 enum ApkgMode {
@@ -247,7 +250,7 @@ fn apkg_man_list(pairs, key, at) {
 # The manifest model of a [[manifest]] table, or 0 when a field cannot be kept as it
 # was written. takumi writes no such table, and its reader refuses one too.
 fn apkg_man_from_pairs(pairs) {
-    var m = alloc(104);
+    var m = alloc(112);
     var ok = apkg_man_str(pairs, "name", m);
     ok = ok & apkg_man_str(pairs, "version", m + 8);
     store64(m + 16, apkg_man_uint(pairs, "release", 1));
@@ -261,6 +264,7 @@ fn apkg_man_from_pairs(pairs) {
     ok = ok & apkg_man_str(pairs, "license", m + 80);
     ok = ok & apkg_man_list(pairs, "groups", m + 88);
     ok = ok & apkg_man_list(pairs, "depends", m + 96);
+    ok = ok & apkg_man_str(pairs, "system", m + 104);
     if (ok == 0) { return 0; }
     return m;
 }
@@ -785,6 +789,39 @@ fn apkg_setid_refusal(p, config) {
     return str_builder_build(sb);
 }
 
+# Why this package's programs would not run where they are going, as a Str, or 0 when
+# they would, or when the package does not say what they are for (ADR 0006).
+fn apkg_system_refusal(p, config) {
+    var is = apkg_man_system(apkg_manifest(p));
+    if (is == 0) { return 0; }
+    if (streq(is, "any") == 1) { return 0; }
+    if (streq(is, acfg_system(config)) == 1) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "ark: refusing install — ");
+    str_builder_add_cstr(sb, apkg_man_name(apkg_manifest(p)));
+    str_builder_add_cstr(sb, " is for ");
+    str_builder_add_cstr(sb, is);
+    str_builder_add_cstr(sb, ", and this install is for ");
+    str_builder_add_cstr(sb, acfg_system(config));
+    # Not when --system has said what the root is for, nor for a name it does not take.
+    if (streq(acfg_system(config), ark_own_system()) == 1 && ark_system_option_problem(is, "/") == 0) {
+        str_builder_add_cstr(sb, ". For a root that ");
+        str_builder_add_cstr(sb, is);
+        str_builder_add_cstr(sb, " will run from, pass --root and --system ");
+        str_builder_add_cstr(sb, is);
+    }
+    return str_builder_build(sb);
+}
+
+# What is wrong with `--system name --root root` (cstrs, "" for one that is not
+# there), or 0 (ADR 0006).
+fn ark_system_option_problem(name, root) {
+    if (streq(name, "linux") == 0 && streq(name, "agnos") == 0) { return "--system is linux or agnos"; }
+    if (streq(name, ark_own_system()) == 1) { return 0; }
+    if (strlen(root) > 0) { return 0; }
+    return "--system for another system than this one needs --root: its programs would not run here";
+}
+
 # "/path (is 0755, the package says 0700)"
 fn apkg_mode_diff(pathc, is, want) {
     var sb = str_builder_new();
@@ -960,12 +997,13 @@ fn ark_pkg_open(config, ark_path_cstr, max_len, want, why, pool = 0) {
         store64(why, str_from("ark: package read or verification failed"));
         return 0;
     }
-    # Trust gate, identity, then the setuid gate (ADR 0004), which --allow-setuid
-    # can open.
+    # Trust gate, identity, the system (ADR 0006), then the setuid gate (ADR 0004),
+    # which --allow-setuid can open.
     var need_trusted = 0;
     if (want != 0) { need_trusted = ark_want_trusted(want); }
     var no = apkg_signer_refusal(p, config, need_trusted);
     if (no == 0) { no = apkg_identity_refusal(p, want); }
+    if (no == 0) { no = apkg_system_refusal(p, config); }
     if (no == 0) { no = apkg_setid_refusal(p, config); }
     if (no != 0) { store64(why, no); return 0; }
     return p;
